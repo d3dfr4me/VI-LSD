@@ -153,6 +153,7 @@ impl Front {
         if self.closed {
             return;
         }
+        crate::lsd_xray::publish_tls_ring_dirty();
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();

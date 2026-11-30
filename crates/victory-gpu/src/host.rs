@@ -6322,7 +6322,20 @@ impl Host {
             batch.copy_spans(runs);
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
-            ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+            ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).filter_map(|s| {
+                let (mut a, b) = (s.1, s.2);
+                if s.0.is_giant_heap()
+                    && let Some((rbase, rend)) = crate::lsd_xray::ring_range()
+                {
+                    if a >= rbase && b <= rend {
+                        return None;
+                    }
+                    if a < rend && b > rbase {
+                        a = a.max(rend);
+                    }
+                }
+                (a < b).then_some((a, b))
+            }));
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             crate::watch::ask_once(&batch.ranges);
@@ -6403,6 +6416,7 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
+        crate::shadow::flush_ring_dirty();
         let card = self.card_before(&declared, &picked, flown);
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);

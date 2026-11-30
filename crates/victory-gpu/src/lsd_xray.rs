@@ -155,6 +155,407 @@ pub fn set_guest_image(base: u64, size: u64) {
             size >> 20
         );
     }
+    if ring_hook_on() {
+        install_ring_hooks(base, size);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hook #1B: Direct RAGE Per-Frame Ring Allocator Hook (`VICTORY_LSD_RING_HOOK=1`)
+// ---------------------------------------------------------------------------
+
+pub fn ring_hook_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_RING_HOOK").is_some_and(|v| v != "0"))
+}
+
+static RING_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
+static ORIG_RING_1: AtomicU64 = AtomicU64::new(0);
+static ORIG_RING_2: AtomicU64 = AtomicU64::new(0);
+static ORIG_RING_3: AtomicU64 = AtomicU64::new(0);
+static RING_BASE_GLOBAL: AtomicU64 = AtomicU64::new(0);
+static RING_SIZE_GLOBAL: AtomicU64 = AtomicU64::new(0);
+static RING_BASE_CACHED: AtomicU64 = AtomicU64::new(0);
+static RING_SIZE_CACHED: AtomicU64 = AtomicU64::new(0);
+static RING_HAS_DIRTY: AtomicBool = AtomicBool::new(false);
+
+// 1024 * 64 * 4096 = 256 MiB coverage (8 KiB total, L1-resident).
+const RING_WORDS: usize = 1024;
+static RING_DIRTY: [AtomicU64; RING_WORDS] = [const { AtomicU64::new(0) }; RING_WORDS];
+
+struct TlsRingDirty {
+    words: [u64; RING_WORDS],
+    has_dirty: bool,
+    has_closed: bool,
+    lo_w: usize,
+    hi_w: usize,
+}
+
+impl TlsRingDirty {
+    const fn new() -> Self {
+        Self {
+            words: [0u64; RING_WORDS],
+            has_dirty: false,
+            has_closed: false,
+            lo_w: RING_WORDS,
+            hi_w: 0,
+        }
+    }
+}
+
+thread_local! {
+    static TLS_RING_DIRTY: std::cell::RefCell<TlsRingDirty> = const { std::cell::RefCell::new(TlsRingDirty::new()) };
+}
+
+// 0: allocs, 1: alloc_bytes, 2: flushes, 3: flushed_bytes, 4: skipped_refreshes, 5: tls_publishes, 6: direct_allocs
+static RING_STATS: [AtomicU64; 7] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+pub(crate) fn add_ring_skipped_refresh() {
+    RING_STATS[4].fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline(always)]
+fn load_ring_bounds() -> (usize, usize) {
+    let base = RING_BASE_CACHED.load(Ordering::Acquire) as usize;
+    let size = RING_SIZE_CACHED.load(Ordering::Acquire) as usize;
+    if size != 0 {
+        return (base, size);
+    }
+    let bp = RING_BASE_GLOBAL.load(Ordering::Relaxed) as *const u64;
+    let sp = RING_SIZE_GLOBAL.load(Ordering::Relaxed) as *const u64;
+    if bp.is_null() || sp.is_null() {
+        return (0, 0);
+    }
+    // SAFETY: valid guest .bss addresses inside mapped PE image.
+    let b = unsafe { std::ptr::read_volatile(bp) };
+    let s = unsafe { std::ptr::read_volatile(sp) };
+    if b != 0 && s != 0 && s <= (RING_WORDS * 64 * 4096) as u64 {
+        RING_BASE_CACHED.store(b, Ordering::Release);
+        RING_SIZE_CACHED.store(s, Ordering::Release);
+        tracing::info!(
+            target: "victory_gpu::host",
+            "[LSD-RING-HOOK] detected Region 3 ring: base={b:#010x} size={:.1} MiB ({s:#x})",
+            s as f64 / (1024.0 * 1024.0)
+        );
+        return (b as usize, s as usize);
+    }
+    (0, 0)
+}
+
+#[inline(always)]
+fn mark_global_dirty(lo_page: usize, hi_page: usize, lo_w: usize, hi_w: usize) {
+    if lo_w == hi_w {
+        let count = (hi_page - lo_page) + 1;
+        let mask = if count >= 64 { u64::MAX } else { ((1u64 << count) - 1) << (lo_page & 63) };
+        RING_DIRTY[lo_w].fetch_or(mask, Ordering::Release);
+    } else {
+        let lo_mask = u64::MAX << (lo_page & 63);
+        RING_DIRTY[lo_w].fetch_or(lo_mask, Ordering::Release);
+        for w in (lo_w + 1)..hi_w {
+            RING_DIRTY[w].store(u64::MAX, Ordering::Release);
+        }
+        let hi_bits = (hi_page & 63) + 1;
+        let hi_mask = if hi_bits >= 64 { u64::MAX } else { (1u64 << hi_bits) - 1 };
+        RING_DIRTY[hi_w].fetch_or(hi_mask, Ordering::Release);
+    }
+    RING_HAS_DIRTY.store(true, Ordering::Release);
+}
+
+#[inline(always)]
+fn mark_ring_dirty(ptr: usize, size: u32) {
+    if ptr == 0 || size == 0 {
+        return;
+    }
+    let (rbase, rsize) = load_ring_bounds();
+    if rsize == 0 || ptr < rbase {
+        return;
+    }
+    let off = ptr - rbase;
+    if off >= rsize {
+        return;
+    }
+    let end = (off + size as usize).min(rsize);
+    let lo_page = off >> 12;
+    let hi_page = (end - 1) >> 12;
+    let lo_w = lo_page >> 6;
+    let hi_w = (hi_page >> 6).min(RING_WORDS - 1);
+    let direct = TLS_RING_DIRTY.with(|cell| {
+        let mut tls = cell.borrow_mut();
+        if lo_w == hi_w {
+            let count = (hi_page - lo_page) + 1;
+            let mask = if count >= 64 { u64::MAX } else { ((1u64 << count) - 1) << (lo_page & 63) };
+            tls.words[lo_w] |= mask;
+        } else {
+            let lo_mask = u64::MAX << (lo_page & 63);
+            tls.words[lo_w] |= lo_mask;
+            for w in (lo_w + 1)..hi_w {
+                tls.words[w] = u64::MAX;
+            }
+            let hi_bits = (hi_page & 63) + 1;
+            let hi_mask = if hi_bits >= 64 { u64::MAX } else { (1u64 << hi_bits) - 1 };
+            tls.words[hi_w] |= hi_mask;
+        }
+        tls.has_dirty = true;
+        if lo_w < tls.lo_w {
+            tls.lo_w = lo_w;
+        }
+        if hi_w > tls.hi_w {
+            tls.hi_w = hi_w;
+        }
+        !tls.has_closed
+    });
+    if direct {
+        mark_global_dirty(lo_page, hi_page, lo_w, hi_w);
+        RING_STATS[6].fetch_add(1, Ordering::Relaxed);
+    }
+    RING_STATS[0].fetch_add(1, Ordering::Relaxed);
+    RING_STATS[1].fetch_add(size as u64, Ordering::Relaxed);
+}
+
+/// Called from `ID3D12GraphicsCommandList::Close()` on the recording thread:
+/// all writes to this thread's Region 3 ring allocations are now complete, so
+/// publish them atomically into global `RING_DIRTY` for the next submission.
+#[inline]
+pub(crate) fn publish_tls_ring_dirty() {
+    if !RING_HOOK_INSTALLED.load(Ordering::Relaxed) {
+        return;
+    }
+    TLS_RING_DIRTY.with(|cell| {
+        let mut tls = cell.borrow_mut();
+        tls.has_closed = true;
+        if !tls.has_dirty {
+            return;
+        }
+        let lo = tls.lo_w;
+        let hi = tls.hi_w.min(RING_WORDS - 1);
+        for w in lo..=hi {
+            let m = tls.words[w];
+            if m != 0 {
+                tls.words[w] = 0;
+                RING_DIRTY[w].fetch_or(m, Ordering::Release);
+            }
+        }
+        tls.has_dirty = false;
+        tls.lo_w = RING_WORDS;
+        tls.hi_w = 0;
+        RING_HAS_DIRTY.store(true, Ordering::Release);
+        RING_STATS[5].fetch_add(1, Ordering::Relaxed);
+    });
+}
+
+extern "C" fn lsd_ring_hook_1(ctx: usize, size: u32, align: u32) -> usize {
+    let orig_addr = ORIG_RING_1.load(Ordering::Relaxed) as usize;
+    // SAFETY: valid guest function at image_base + 0x4d9f410 with Win64 ABI.
+    let orig: extern "C" fn(usize, u32, u32) -> usize = unsafe { std::mem::transmute(orig_addr) };
+    let ptr = orig(ctx, size, align);
+    mark_ring_dirty(ptr, size);
+    ptr
+}
+
+extern "C" fn lsd_ring_hook_2(ctx: usize, size: u32, align: u32) -> usize {
+    let orig_addr = ORIG_RING_2.load(Ordering::Relaxed) as usize;
+    // SAFETY: valid guest function at image_base + 0x4e32450 with Win64 ABI.
+    let orig: extern "C" fn(usize, u32, u32) -> usize = unsafe { std::mem::transmute(orig_addr) };
+    let ptr = orig(ctx, size, align);
+    mark_ring_dirty(ptr, size);
+    ptr
+}
+
+extern "C" fn lsd_ring_hook_3(ctx: usize, size: u32) -> usize {
+    let orig_addr = ORIG_RING_3.load(Ordering::Relaxed) as usize;
+    // SAFETY: valid guest function at image_base + 0x517a470 with Win64 ABI (2 args: ctx, size).
+    let orig: extern "C" fn(usize, u32) -> usize = unsafe { std::mem::transmute(orig_addr) };
+    let ptr = orig(ctx, size);
+    mark_ring_dirty(ptr, size);
+    ptr
+}
+
+fn install_ring_hooks(base: u64, size: u64) {
+    const RVA_1: u64 = 0x4d9f400;
+    const RVA_1_ORIG: u64 = 0x4d9f410;
+    const RVA_2: u64 = 0x4e32440;
+    const RVA_2_ORIG: u64 = 0x4e32450;
+    const RVA_3: u64 = 0x517a460;
+    const RVA_3_ORIG: u64 = 0x517a470;
+    const RVA_RING_BASE: u64 = 0x75df1b8;
+    const RVA_RING_SIZE: u64 = 0x75df1d0;
+    const EXPECTED: [u8; 16] = [
+        0xe9, 0x0b, 0x00, 0x00, 0x00, 0xcc, 0xcc, 0xcc,
+        0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+    ];
+    if size <= RVA_RING_SIZE + 8 {
+        tracing::warn!(target: "victory_gpu::host", "[LSD-RING-HOOK] image too small ({size:#x}), skipping");
+        return;
+    }
+    unsafe {
+        let p1 = (base + RVA_1) as *mut u8;
+        let p2 = (base + RVA_2) as *mut u8;
+        let p3 = (base + RVA_3) as *mut u8;
+        let s1 = std::slice::from_raw_parts(p1, 16);
+        let s2 = std::slice::from_raw_parts(p2, 16);
+        let s3 = std::slice::from_raw_parts(p3, 16);
+        if s1 != EXPECTED || s2 != EXPECTED || s3 != EXPECTED {
+            tracing::warn!(
+                target: "victory_gpu::host",
+                "[LSD-RING-HOOK] unexpected stock bytes at +0x4d9f400 / +0x4e32440 / +0x517a460, refusing to patch"
+            );
+            return;
+        }
+        ORIG_RING_1.store(base + RVA_1_ORIG, Ordering::Release);
+        ORIG_RING_2.store(base + RVA_2_ORIG, Ordering::Release);
+        ORIG_RING_3.store(base + RVA_3_ORIG, Ordering::Release);
+        RING_BASE_GLOBAL.store(base + RVA_RING_BASE, Ordering::Release);
+        RING_SIZE_GLOBAL.store(base + RVA_RING_SIZE, Ordering::Release);
+
+        let patch_one = |dst: *mut u8, target: usize| -> bool {
+            let mut old: u32 = 0;
+            let ok = windows_sys::Win32::System::Memory::VirtualProtect(
+                dst.cast(),
+                16,
+                windows_sys::Win32::System::Memory::PAGE_EXECUTE_READWRITE,
+                &mut old,
+            );
+            if ok == 0 {
+                return false;
+            }
+            // mov rax, imm64; jmp rax (12 bytes)
+            let mut code = [0x90u8; 16];
+            code[0] = 0x48;
+            code[1] = 0xb8;
+            code[2..10].copy_from_slice(&(target as u64).to_le_bytes());
+            code[10] = 0xff;
+            code[11] = 0xe0;
+            std::ptr::copy_nonoverlapping(code.as_ptr(), dst, 16);
+            let mut _tmp: u32 = 0;
+            windows_sys::Win32::System::Memory::VirtualProtect(dst.cast(), 16, old, &mut _tmp);
+            windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(
+                windows_sys::Win32::System::Threading::GetCurrentProcess(),
+                dst.cast(),
+                16,
+            );
+            true
+        };
+        if patch_one(p1, lsd_ring_hook_1 as *const () as usize)
+            && patch_one(p2, lsd_ring_hook_2 as *const () as usize)
+            && patch_one(p3, lsd_ring_hook_3 as *const () as usize)
+        {
+            RING_HOOK_INSTALLED.store(true, Ordering::Release);
+            tracing::info!(
+                target: "victory_gpu::host",
+                "[LSD-RING-HOOK] installed 3 detours at +0x4d9f400, +0x4e32440, +0x517a460 (base={base:#014x})"
+            );
+        } else {
+            tracing::warn!(target: "victory_gpu::host", "[LSD-RING-HOOK] VirtualProtect failed");
+        }
+    }
+}
+
+/// Returns `Some((ring_base, ring_end))` when the RAGE ring hook is active and
+/// Region 3 has been initialized by the title.
+#[inline]
+pub(crate) fn ring_range() -> Option<(usize, usize)> {
+    if !RING_HOOK_INSTALLED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let size = RING_SIZE_CACHED.load(Ordering::Acquire) as usize;
+    if size == 0 {
+        return None;
+    }
+    let base = RING_BASE_CACHED.load(Ordering::Acquire) as usize;
+    Some((base, base + size))
+}
+
+/// Drain dirty 4 KiB page runs published by closed command lists (single-pass,
+/// zero double-flush amplification). Returns `Some(ring_base)`.
+pub(crate) fn drain_ring_dirty(out: &mut Vec<(usize, usize)>) -> Option<usize> {
+    out.clear();
+    let (rbase, rend) = ring_range()?;
+    let rsize = rend.saturating_sub(rbase);
+    if rsize == 0 {
+        return None;
+    }
+    if !RING_HAS_DIRTY.swap(false, Ordering::AcqRel) {
+        return Some(rbase);
+    }
+    let words = ((rsize + 4095) >> 12).div_ceil(64).min(RING_WORDS);
+    let mut run_start: Option<usize> = None;
+    let mut run_end: usize = 0;
+    let mut flushed_bytes: u64 = 0;
+    for w in 0..words {
+        let mut mask = RING_DIRTY[w].swap(0, Ordering::AcqRel);
+        if mask == 0 {
+            if let Some(s) = run_start.take() {
+                let len = (run_end - s).min(rsize - s);
+                if len > 0 {
+                    out.push((s, len));
+                    flushed_bytes += len as u64;
+                }
+            }
+            continue;
+        }
+        let base_page = w * 64;
+        while mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            let page = base_page + bit;
+            let off = page << 12;
+            let end = (off + 4096).min(rsize);
+            if let Some(s) = run_start {
+                if off == run_end {
+                    run_end = end;
+                } else {
+                    let len = run_end - s;
+                    out.push((s, len));
+                    flushed_bytes += len as u64;
+                    run_start = Some(off);
+                    run_end = end;
+                }
+            } else {
+                run_start = Some(off);
+                run_end = end;
+            }
+            mask &= mask - 1;
+        }
+    }
+    if let Some(s) = run_start.take() {
+        let len = (run_end - s).min(rsize - s);
+        if len > 0 {
+            out.push((s, len));
+            flushed_bytes += len as u64;
+        }
+    }
+    if flushed_bytes > 0 {
+        RING_STATS[2].fetch_add(1, Ordering::Relaxed);
+        RING_STATS[3].fetch_add(flushed_bytes, Ordering::Relaxed);
+    }
+    static LAST_LOG: OnceLock<Mutex<Instant>> = OnceLock::new();
+    let lock = LAST_LOG.get_or_init(|| Mutex::new(Instant::now()));
+    if let Ok(mut last) = lock.try_lock()
+        && last.elapsed() >= Duration::from_secs(15)
+    {
+        *last = Instant::now();
+        let allocs = RING_STATS[0].load(Ordering::Relaxed);
+        let ab = RING_STATS[1].load(Ordering::Relaxed);
+        let flushes = RING_STATS[2].load(Ordering::Relaxed);
+        let fb = RING_STATS[3].load(Ordering::Relaxed);
+        let skipped = RING_STATS[4].load(Ordering::Relaxed);
+        let pubs = RING_STATS[5].load(Ordering::Relaxed);
+        let direct = RING_STATS[6].load(Ordering::Relaxed);
+        tracing::info!(
+            target: "victory_gpu::host",
+            "[LSD-RING-HOOK] allocs={allocs} ({:.1} MB) | flushes={flushes} ({:.1} MB) | skipped={skipped} | tls_pub={pubs} direct={direct}",
+            ab as f64 / (1024.0 * 1024.0),
+            fb as f64 / (1024.0 * 1024.0),
+        );
+    }
+    Some(rbase)
 }
 
 fn to_guest_rva(addr: u64) -> Option<u64> {

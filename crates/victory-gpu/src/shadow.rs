@@ -2501,6 +2501,75 @@ fn wc_bar() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WC_BAR").is_some_and(|v| v == "1"))
 }
 
+/// Victory-LSD (Hook #1A): place the 174 MiB low-32-bit GPU heap directly in
+/// ReBAR GDDR6 VRAM (`D3D12_HEAP_TYPE_GPU_UPLOAD`, `written=true`).
+fn giant_bar() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_GIANT_BAR").is_some_and(|v| v == "1"))
+}
+
+static GIANT_SHADOW: Mutex<Option<std::sync::Weak<Shadow>>> = Mutex::new(None);
+
+fn register_giant_shadow(shadow: &Arc<Shadow>) {
+    *GIANT_SHADOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(shadow));
+}
+
+/// Victory-LSD (Hook #1B): flush dirty 4 KiB pages recorded by the RAGE ring
+/// allocator hook directly into the 174 MiB shadow's mapping (either ReBAR
+/// `GPU_UPLOAD` with `VICTORY_LSD_GIANT_BAR=1`, or `card.staging` + `card_changed`).
+pub(crate) fn flush_ring_dirty() {
+    if !crate::lsd_xray::ring_hook_on() {
+        return;
+    }
+    let Some(shadow) = GIANT_SHADOW
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|w| w.upgrade())
+    else {
+        return;
+    };
+    if shadow.place.is_some() {
+        return;
+    }
+    thread_local! {
+        static RUNS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    RUNS.with_borrow_mut(|runs| {
+        let Some(rbase) = crate::lsd_xray::drain_ring_dirty(runs) else {
+            return;
+        };
+        if runs.is_empty() {
+            return;
+        }
+        let sstart = shadow.start as usize;
+        let slen = shadow.len as usize;
+        for &(off, len) in runs.iter() {
+            let guest_from = rbase + off;
+            if guest_from < sstart {
+                continue;
+            }
+            let dst_off = guest_from - sstart;
+            if dst_off >= slen {
+                continue;
+            }
+            let n = len.min(slen - dst_off);
+            if n == 0 {
+                continue;
+            }
+            // SAFETY: Region 3 (`[rbase, rbase + rsize)`) is permanently mapped
+            // committed RAM for the lifetime of the 185 MiB heap, and `dst_off + n <= slen`
+            // lies inside `shadow.data`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(guest_from as *const u8, shadow.data.add(dst_off), n);
+            }
+            if shadow.card.is_some() {
+                shadow.card_changed(dst_off, dst_off + n);
+            }
+        }
+    });
+}
+
 /// A buffer of `size` bytes in card memory the CPU maps, for [`wc_bar`],
 /// counted with the card sides of copies ([`card_limits`]).
 fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
@@ -3580,7 +3649,7 @@ impl Shadow {
         }
         // Victory-LSD: selective NO_BACK for the 174 MiB low-32-bit cacheable
         // GPU heap (`VICTORY_LSD_GIANT_NO_BACK=hot4` or `all`).
-        if self.card.is_some() && self.len >= (100 << 20) && !self.write_combined() {
+        if (self.card.is_some() || self.mapped) && self.len >= (100 << 20) && !self.write_combined() {
             static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
             let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_LSD_GIANT_NO_BACK").ok().as_deref() {
                 Some("all") | Some("1") => 2,
@@ -4425,9 +4494,27 @@ impl Shadow {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (from, to) = (address.max(start), (address + len).min(end));
+        let (mut from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
             return true;
+        }
+        // Victory-LSD (Hook #1B): Region 3 of the 174 MiB heap is tracked
+        // authoritatively by the RAGE ring hook and flushed once per submission.
+        // Only apply to the 174 MiB buffer itself — never to LOOSE windows overlapping Region 3.
+        if self.is_giant_heap()
+            && let Some((rbase, rend)) = crate::lsd_xray::ring_range()
+        {
+            if from >= rbase && to <= rend {
+                crate::lsd_xray::add_ring_skipped_refresh();
+                return true;
+            }
+            if from < rend && to > rbase {
+                from = from.max(rend);
+                if from >= to {
+                    crate::lsd_xray::add_ring_skipped_refresh();
+                    return true;
+                }
+            }
         }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
@@ -4454,7 +4541,20 @@ impl Shadow {
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
-    fn update_free(&self, from: usize, to: usize) -> usize {
+    fn update_free(&self, mut from: usize, to: usize) -> usize {
+        if self.is_giant_heap()
+            && let Some((rbase, rend)) = crate::lsd_xray::ring_range()
+        {
+            if from >= rbase && to <= rend {
+                return 0;
+            }
+            if from < rend && to > rbase {
+                from = from.max(rend);
+                if from >= to {
+                    return 0;
+                }
+            }
+        }
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 // (A range whose blocks rest after a write has no guard now.)
@@ -4814,6 +4914,13 @@ impl Shadow {
     /// ([`cards`]).
     pub(crate) fn carded(&self) -> bool {
         self.card.is_some()
+    }
+
+    /// Whether this `Shadow` is the 174 MiB low-32-bit GPU heap buffer itself
+    /// (and NOT a `LOOSE` window overlapping it).
+    #[inline]
+    pub(crate) fn is_giant_heap(&self) -> bool {
+        !self.window && self.start < (1u64 << 32) && self.len >= (100 << 20)
     }
 
     /// Shaders store in it what is not declared: from here on only the dwords
@@ -5741,6 +5848,32 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
+        // Victory-LSD (Hook #1A): place the 174 MiB low-32-bit GPU heap directly
+        // in ReBAR GDDR6 VRAM (`D3D12_HEAP_TYPE_GPU_UPLOAD`, `written=true`) when
+        // `VICTORY_LSD_GIANT_BAR=1`.
+        if giant_bar()
+            && key.0 < (1u64 << 32)
+            && len >= (100 << 20)
+            && let Some((buffer, data)) = wc_mapped_for(size)
+        {
+            crate::host::name(&buffer, || {
+                format!("title buffer {:#x}+{len:#x} giant ReBAR on the card", key.0)
+            });
+            tracing::info!(
+                target: "victory_gpu::host",
+                start = format_args!("{:#x}", key.0),
+                len,
+                "[LSD-GIANT-BAR] placed 174 MiB heap in ReBAR GPU_UPLOAD (no card.staging, no CopyBufferRegion)"
+            );
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
+            shadow.mapped = true;
+            let arc = Arc::new(shadow);
+            register_giant_shadow(&arc);
+            entry.shadow = Some(arc);
+            return entry.shadow.clone();
+        }
         // Write-combined memory with `VICTORY_WC_BAR`: one buffer in the card's
         // memory that the CPU maps, no CPU's side, nothing sent, and what
         // shaders write stays there ([`wc_bar`]).
@@ -5807,6 +5940,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
         let shadow = Arc::new(shadow);
+        if key.0 < (1u64 << 32) && len >= (100 << 20) {
+            register_giant_shadow(&shadow);
+        }
         if shadow.card.is_some() {
             carded(&shadow);
         }

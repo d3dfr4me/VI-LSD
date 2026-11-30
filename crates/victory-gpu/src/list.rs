@@ -778,8 +778,11 @@ extern "system" fn list_type(this: This) -> u32 {
 extern "system" fn close(this: This) -> HRESULT {
     let _called = crate::timeline::span("the title's Close");
     #[cfg(windows)]
-    if let Some(host) = host_list(this) {
-        host.close();
+    {
+        crate::lsd_xray::publish_tls_ring_dirty();
+        if let Some(host) = host_list(this) {
+            host.close();
+        }
     }
     S_OK
 }
