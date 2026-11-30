@@ -239,41 +239,51 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         return None;
     }
     let memory = memory(host, at)?;
-    let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize, Option<(usize, usize, usize)>)> = Vec::new();
+    let mut moves: Vec<(usize, usize, usize, bool)> = Vec::new();
+    // (from, ranges, to, ring_work, direct_all_guest)
+    let mut work: Vec<(usize, &[(usize, usize)], usize, Option<(usize, usize, usize)>, bool)> = Vec::new();
     let ring_direct = crate::lsd_xray::ring_hook_on() && !crate::host::upcheck::on();
     let ring_bounds = ring_direct.then(crate::lsd_xray::ring_range).flatten();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
-        let from = shadow.card_data() as usize;
         let sstart = shadow.span().0 as usize;
+        let direct_all = shadow.direct_upload_eligible();
+        let from = if direct_all { sstart } else { shadow.card_data() as usize };
         let direct = if shadow.is_giant_heap() { ring_bounds } else { None };
-        if let Some((rbase, rend)) = direct {
+        if direct_all {
+            for &(a, to, n) in &copy.runs {
+                let ga = sstart + a;
+                let gb = ga + n;
+                // Region 3 is permanently committed RAM -> raw memcpy; all other guest ranges use SEH-safe copy_mapped.
+                let is_ring3 = direct.is_some_and(|(rbase, rend)| ga >= rbase && gb <= rend);
+                moves.push((ga, memory.data + to as usize, n, !is_ring3));
+            }
+        } else if let Some((rbase, rend)) = direct {
             for &(a, to, n) in &copy.runs {
                 let ga = sstart + a;
                 let gb = ga + n;
                 let dst = memory.data + to as usize;
                 if gb <= rbase || ga >= rend {
-                    moves.push((from + a, dst, n));
+                    moves.push((from + a, dst, n, false));
                 } else {
                     // Exact 3-way split around Region 3 `[rbase, rend)`:
                     // bytes inside Region 3 are copied directly from Guest RAM!
                     if ga < rbase {
                         let part = rbase - ga;
-                        moves.push((from + a, dst, part));
+                        moves.push((from + a, dst, part, false));
                     }
                     let lo = ga.max(rbase);
                     let hi = gb.min(rend);
                     if lo < hi {
-                        moves.push((lo, dst + (lo - ga), hi - lo));
+                        moves.push((lo, dst + (lo - ga), hi - lo, false));
                     }
                     if gb > rend {
                         let part = gb - rend;
-                        moves.push((from + (rend - sstart), dst + (rend - ga), part));
+                        moves.push((from + (rend - sstart), dst + (rend - ga), part, false));
                     }
                 }
             }
         } else {
-            moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+            moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n, false)));
         }
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
@@ -281,15 +291,32 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
             let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
             if words > 0 {
-                work.push((from, ranges, to, ring_work));
+                work.push((from, ranges, to, ring_work, direct_all));
                 to += words * 8;
             }
         }
     }
     let one = |i: usize| {
-        let (from, ranges, to, ring_work) = work[i];
+        let (from, ranges, to, ring_work, direct_all) = work[i];
         let mut to = to as *mut [u32; 2];
+        let mut buf = [0u8; SHORT];
         for &(a, b) in ranges.iter().filter(|r| short(r)) {
+            if direct_all {
+                let is_ring3 = ring_work.is_some_and(|(sstart, rbase, rend)| sstart + a >= rbase && sstart + b <= rend);
+                if !is_ring3 {
+                    let n = b - a;
+                    crate::host::copy_mapped(buf.as_mut_ptr(), (from + a) as *const u8, n, false);
+                    for k in (0..n).step_by(4) {
+                        let word = u32::from_le_bytes([buf[k], buf[k + 1], buf[k + 2], buf[k + 3]]);
+                        // SAFETY: inside `memory`, which has room for every pair.
+                        unsafe {
+                            to.write([(a + k) as u32, word]);
+                            to = to.add(1);
+                        }
+                    }
+                    continue;
+                }
+            }
             let src_base = match ring_work {
                 Some((sstart, rbase, rend)) if sstart + a >= rbase && sstart + b <= rend => sstart,
                 _ => from,
@@ -309,7 +336,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
     STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    crate::shadow::copy_all_checked(moves);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies })
 }

@@ -5180,15 +5180,46 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    // Victory-LSD (`VICTORY_LSD_SMART_BARRIERS=1`): scope UAV barriers
+                    // to the exact `shadow.buffer` resources we are about to compare
+                    // instead of a global `pResource = None` GPU-wide pipeline drain.
+                    static SMART_BARRIERS: OnceLock<bool> = OnceLock::new();
+                    let smart = *SMART_BARRIERS.get_or_init(|| {
+                        std::env::var_os("VICTORY_LSD_SMART_BARRIERS").is_some_and(|v| v == "1")
+                    });
+                    if smart {
+                        let mut seen: Vec<*mut std::ffi::c_void> = Vec::new();
+                        let mut uavs: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+                        for r in plan.ranges.iter().filter(|r| r.compared) {
+                            let raw = r.shadow.buffer.as_raw();
+                            if !seen.contains(&raw) {
+                                seen.push(raw);
+                                uavs.push(D3D12_RESOURCE_BARRIER {
+                                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                            // SAFETY: borrowed pointer; `plan.ranges` holds `Arc<Shadow>` alive past `ResourceBarrier`.
+                                            pResource: std::mem::transmute_copy(&r.shadow.buffer),
+                                        }),
+                                    },
+                                });
+                            }
+                        }
+                        if !uavs.is_empty() {
+                            list.ResourceBarrier(&uavs);
+                        }
+                    } else {
+                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                    pResource: std::mem::ManuallyDrop::new(None),
+                                }),
+                            },
+                        }]);
+                    }
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());

@@ -139,6 +139,11 @@ struct Card {
     valloc_lock: Mutex<()>,
     /// Monotonic ms timestamp when this card was created or last dirtied.
     last_dirty_ms: AtomicU64,
+    /// Whether `card.before` has been created (lock-free fast check for `direct_upload_eligible`).
+    before_made: AtomicBool,
+    /// Whether `Shadow::copy` skipped writing into `Card::staging` (so `card_make_before`
+    /// knows to re-sync `self.data` from title memory if shaders later declare writes).
+    skipped_staging: AtomicBool,
     /// The card side's bytes as they were when the submission's shaders
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
@@ -809,8 +814,26 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     done
 }
 
+/// Victory-LSD (Hook #1D): extend Hook #1C's direct Guest RAM -> D3D12 UPLOAD
+/// fast path to all `no_back` card buffers (`WC+CARD >= wc_no_back_min` and
+/// `GIANT_NO_BACK=all`), skipping the redundant `Card::staging` copy & RAM commit.
+pub(crate) fn direct_no_back_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_DIRECT_NO_BACK").is_some_and(|v| v == "1"))
+}
+
+fn giant_no_back_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_LSD_GIANT_NO_BACK").ok().as_deref() {
+        Some("all") | Some("1") => 2,
+        Some("hot4") => 1,
+        _ => 0,
+    })
+}
+
 /// Copies of memory (from, to, bytes: apart), on several threads if they are
 /// many.
+#[allow(dead_code)]
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
     if bytes > 4 << 20 {
@@ -820,6 +843,26 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     for (src, dst, len) in copies {
         // SAFETY: the caller's ranges.
         unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+    }
+}
+
+/// Like [`copy_all`], but each entry carries `mapped_guest`: when true, uses
+/// SEH-safe `copy_mapped` from Guest RAM directly into the D3D12 `UPLOAD` buffer.
+/// Parallelizes above 256 KiB so per-submission uploads (~0.5-1.5 MiB) fan out
+/// across helper threads instead of serializing on the submitting thread.
+pub(crate) fn copy_all_checked(copies: Vec<(usize, usize, usize, bool)>) {
+    let bytes: usize = copies.iter().map(|c| c.2).sum();
+    if bytes > 256 << 10 {
+        wide(copy_jobs_checked(copies));
+        return;
+    }
+    for (src, dst, len, mapped_guest) in copies {
+        if mapped_guest {
+            crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+        } else {
+            // SAFETY: the caller's ranges.
+            unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+        }
     }
 }
 
@@ -1964,6 +2007,43 @@ fn copy_jobs(copies: Vec<(usize, usize, usize)>) -> Vec<Job> {
             at += n;
             bytes += n;
             if bytes >= WIDE_JOB {
+                flush(&mut group, &mut jobs);
+                bytes = 0;
+            }
+        }
+    }
+    flush(&mut group, &mut jobs);
+    jobs
+}
+
+fn copy_jobs_checked(copies: Vec<(usize, usize, usize, bool)>) -> Vec<Job> {
+    const CHECKED_JOB: usize = 256 << 10;
+    let mut jobs: Vec<Job> = Vec::new();
+    let mut group: Vec<(usize, usize, usize, bool)> = Vec::new();
+    let mut bytes = 0;
+    let flush = |group: &mut Vec<(usize, usize, usize, bool)>, jobs: &mut Vec<Job>| {
+        let group = std::mem::take(group);
+        if !group.is_empty() {
+            jobs.push(Box::new(move || {
+                for (src, dst, len, mapped_guest) in group {
+                    if mapped_guest {
+                        crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                    } else {
+                        // SAFETY: the caller's ranges.
+                        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+                    }
+                }
+            }));
+        }
+    };
+    for (src, dst, len, mapped_guest) in copies {
+        let mut at = 0;
+        while at < len {
+            let n = (CHECKED_JOB - bytes).min(len - at);
+            group.push((src + at, dst + at, n, mapped_guest));
+            at += n;
+            bytes += n;
+            if bytes >= CHECKED_JOB {
                 flush(&mut group, &mut jobs);
                 bytes = 0;
             }
@@ -3794,12 +3874,7 @@ impl Shadow {
         // Victory-LSD: selective NO_BACK for the 174 MiB low-32-bit cacheable
         // GPU heap (`VICTORY_LSD_GIANT_NO_BACK=hot4` or `all`).
         if (self.card.is_some() || self.mapped) && self.len >= (100 << 20) && !self.write_combined() {
-            static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-            let mode = *MODE.get_or_init(|| match std::env::var("VICTORY_LSD_GIANT_NO_BACK").ok().as_deref() {
-                Some("all") | Some("1") => 2,
-                Some("hot4") => 1,
-                _ => 0,
-            });
+            let mode = giant_no_back_mode();
             let skip = match mode {
                 2 => true,
                 1 => {
@@ -5043,6 +5118,14 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        if self.direct_upload_eligible() {
+            if let Some(card) = &self.card {
+                card.skipped_staging.store(true, Ordering::Release);
+            }
+            self.changed(from - start, to - start);
+            self.card_changed(from - start, to - start);
+            return to - from;
+        }
         self.ensure_staging_committed();
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
@@ -5060,6 +5143,29 @@ impl Shadow {
         self.changed(from - start, to - start);
         self.card_changed(from - start, to - start);
         to - from
+    }
+
+    /// Victory-LSD (Hook #1D): whether this `card` shadow can skip `Card::staging`
+    /// and copy directly from Guest RAM -> D3D12 `UPLOAD` in `send::take()`.
+    #[inline]
+    pub(crate) fn direct_upload_eligible(&self) -> bool {
+        if !direct_no_back_on() || self.mapped || self.place.is_some() || self.window {
+            return false;
+        }
+        let Some(card) = &self.card else {
+            return false;
+        };
+        if !crate::host::send_own() || send_changed() || crate::host::upcheck::on() {
+            return false;
+        }
+        if card.before_made.load(Ordering::Acquire)
+            || self.changes_only.load(Ordering::Relaxed)
+            || self.landing.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        (wc_no_back() && self.len >= wc_no_back_min() && self.write_combined())
+            || (self.is_giant_heap() && giant_no_back_mode() == 2)
     }
 
     /// Whether shaders read and write this copy in the card's own memory
@@ -5232,10 +5338,13 @@ impl Shadow {
         if before.is_some() {
             return false;
         }
+        card.before_made.store(true, Ordering::Release);
         self.ensure_staging_committed();
-        if card.valloc_base != 0 && card.valloc_was_decommitted.swap(false, Ordering::AcqRel) {
+        let need_resync = card.skipped_staging.swap(false, Ordering::AcqRel)
+            || (card.valloc_base != 0 && card.valloc_was_decommitted.swap(false, Ordering::AcqRel));
+        if need_resync {
             // Re-sync CPU staging from title memory so the first shader-write merge
-            // compares against real buffer contents rather than zeroed decommitted pages.
+            // compares against real buffer contents rather than zeroed/skipped pages.
             crate::host::copy_mapped(self.data, self.start as *const u8, self.len as usize, false);
         }
         *before = make(card.size);
@@ -5460,6 +5569,8 @@ impl Shadow {
                 valloc_base: 0,
                 valloc_committed: AtomicBool::new(false),
                 valloc_was_decommitted: AtomicBool::new(false),
+            before_made: AtomicBool::new(false),
+            skipped_staging: AtomicBool::new(false),
                 valloc_lock: Mutex::new(()),
                 last_dirty_ms: AtomicU64::new(0),
                 before: Mutex::default(),
@@ -5656,6 +5767,8 @@ mod land_tests {
             valloc_base: 0,
             valloc_committed: AtomicBool::new(false),
             valloc_was_decommitted: AtomicBool::new(false),
+            before_made: AtomicBool::new(false),
+            skipped_staging: AtomicBool::new(false),
             valloc_lock: Mutex::new(()),
             last_dirty_ms: std::sync::atomic::AtomicU64::new(0),
             before: Mutex::default(),
@@ -6150,6 +6263,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     valloc_base: ptr as usize,
                     valloc_committed: AtomicBool::new(true),
                     valloc_was_decommitted: AtomicBool::new(false),
+            before_made: AtomicBool::new(false),
+            skipped_staging: AtomicBool::new(false),
                     valloc_lock: Mutex::new(()),
                     last_dirty_ms: AtomicU64::new(lazy_now_ms()),
                     before: Mutex::default(),
@@ -6176,6 +6291,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     valloc_base: 0,
                     valloc_committed: AtomicBool::new(false),
                     valloc_was_decommitted: AtomicBool::new(false),
+            before_made: AtomicBool::new(false),
+            skipped_staging: AtomicBool::new(false),
                     valloc_lock: Mutex::new(()),
                     last_dirty_ms: AtomicU64::new(0),
                     before: Mutex::default(),
@@ -6416,6 +6533,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         valloc_base: 0,
         valloc_committed: AtomicBool::new(false),
         valloc_was_decommitted: AtomicBool::new(false),
+            before_made: AtomicBool::new(false),
+            skipped_staging: AtomicBool::new(false),
         valloc_lock: Mutex::new(()),
         last_dirty_ms: AtomicU64::new(0),
         before: Mutex::default(),
@@ -6511,6 +6630,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 valloc_base: 0,
                 valloc_committed: AtomicBool::new(false),
                 valloc_was_decommitted: AtomicBool::new(false),
+            before_made: AtomicBool::new(false),
+            skipped_staging: AtomicBool::new(false),
                 valloc_lock: Mutex::new(()),
                 last_dirty_ms: AtomicU64::new(0),
                 before: Mutex::default(),

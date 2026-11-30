@@ -917,8 +917,21 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .collect();
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
+        // Victory-LSD (`VICTORY_LSD_SMART_BARRIERS=1`): skip read->read buffer
+        // transitions (StateBefore has no write state: UAV 0x8 | STREAM_OUT 0x10 | COPY_DEST 0x400).
+        static SMART_BARRIERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let smart = *SMART_BARRIERS
+            .get_or_init(|| std::env::var_os("VICTORY_LSD_SMART_BARRIERS").is_some_and(|v| v == "1"));
+        const BUFFER_WRITE_STATES: u32 = 0x8 | 0x10 | 0x400;
         if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
+            if b.kind == 1 || b.first.is_null() || crate::resource::buffer_bytes(b.first).is_none() {
+                return false;
+            }
+            if smart && b.kind == 0 {
+                let state_before = (b.second >> 32) as u32;
+                return (state_before & BUFFER_WRITE_STATES) != 0;
+            }
+            true
         }) {
             host.push(UAV_BARRIER);
             #[cfg(feature = "diagnostics")]
