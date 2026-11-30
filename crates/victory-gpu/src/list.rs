@@ -909,14 +909,37 @@ pub(super) fn smart_barriers_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_SMART_BARRIERS").is_some_and(|v| v == "1"))
 }
 
-/// Victory-LSD barrier telemetry: [buf_skipped, buf_emitted, grp_skipped, grp_emitted].
+/// Victory-LSD barrier telemetry: [buf_skipped, buf_emitted, grp_skipped, grp_scoped, grp_global].
 #[cfg(windows)]
-static SMART_BARRIER_STATS: [std::sync::atomic::AtomicU64; 4] = [
+static SMART_BARRIER_STATS: [std::sync::atomic::AtomicU64; 5] = [
+    std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
 ];
+
+/// Victory-LSD (`VICTORY_LSD_BARRIER_XRAY=1`): record top emitted Enhanced Barrier
+/// `(type, sync_before, sync_after, access_before, access_after, has_res)` tuples.
+#[cfg(windows)]
+fn barrier_xray_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_BARRIER_XRAY").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
+static BARRIER_XRAY: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<(u32, u32, u32, u32, u32, bool), u64>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(windows)]
+fn note_barrier_xray(kind: u32, sync_b: u32, sync_a: u32, acc_b: u32, acc_a: u32, has_res: bool) {
+    if !barrier_xray_on() {
+        return;
+    }
+    let mut map = BARRIER_XRAY.lock().unwrap_or_else(|e| e.into_inner());
+    *map.entry((kind, sync_b, sync_a, acc_b, acc_a, has_res)).or_insert(0) += 1;
+}
 
 #[cfg(windows)]
 fn maybe_log_smart_barriers() {
@@ -929,40 +952,87 @@ fn maybe_log_smart_barriers() {
         let bs = SMART_BARRIER_STATS[0].load(Relaxed);
         let be = SMART_BARRIER_STATS[1].load(Relaxed);
         let gs = SMART_BARRIER_STATS[2].load(Relaxed);
-        let ge = SMART_BARRIER_STATS[3].load(Relaxed);
-        if (bs | be | gs | ge) != 0 {
+        let gsc = SMART_BARRIER_STATS[3].load(Relaxed);
+        let ggl = SMART_BARRIER_STATS[4].load(Relaxed);
+        if (bs | be | gs | gsc | ggl) != 0 {
             tracing::info!(
                 target: "victory_gpu::host",
-                "[LSD-BARRIERS] legacy_buf: skipped={bs} emitted={be} | enhanced_groups: skipped={gs} emitted={ge}"
+                "[LSD-BARRIERS] legacy_buf: skipped={bs} emitted={be} | enhanced_groups: skipped={gs} scoped={gsc} global={ggl}"
             );
+        }
+        if barrier_xray_on() {
+            let mut entries: Vec<_> = {
+                let map = BARRIER_XRAY.lock().unwrap_or_else(|e| e.into_inner());
+                map.iter().map(|(&k, &v)| (v, k)).collect()
+            };
+            entries.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            for (rank, (cnt, (kind, sb, sa, ab, aa, has_res))) in entries.into_iter().take(15).enumerate() {
+                let kname = match kind {
+                    0 => "GLOBAL",
+                    1 => "TEX",
+                    2 => "BUF",
+                    _ => "OTHER",
+                };
+                tracing::info!(
+                    target: "victory_gpu::host",
+                    "[LSD-BARRIER-XRAY] #{:02} hits={cnt:<8} {kname:<6} sync={sb:#010x}->{sa:#010x} acc={ab:#010x}->{aa:#010x} res={has_res}",
+                    rank + 1
+                );
+            }
         }
     }
 }
 
-/// Victory-LSD (Hook #5B): inspect D3D12 Enhanced Barrier groups (`D3D12_BARRIER_GROUP`)
-/// and return `true` only if at least one barrier actually requires a GPU UAV sync.
+/// Victory-LSD (Hook #5C): result of inspecting a `D3D12_BARRIER_GROUP` array.
 #[cfg(windows)]
-pub(super) fn barrier_groups_need_uav(count: u32, groups: *const u8) -> bool {
+pub(super) enum GroupBarrierPlan {
+    /// Zero GPU sync needed (read-only / `SyncAfter=NONE` / `AccessAfter=NO_ACCESS` / `BUF COPY_DEST`).
+    Skip,
+    /// Per-resource scoped UAV barriers on up to 8 title `ID3D12Resource*` handles.
+    Scoped([u64; 8], usize),
+    /// Global NULL UAV barrier fallback.
+    Global,
+}
+
+/// Victory-LSD (Hook #5C): inspect D3D12 Enhanced Barrier groups (`D3D12_BARRIER_GROUP`)
+/// and classify into `Skip`, `Scoped(resources)`, or `Global`.
+#[cfg(windows)]
+pub(super) fn plan_barrier_groups(count: u32, groups: *const u8) -> GroupBarrierPlan {
     if count == 0 {
-        return false;
+        return GroupBarrierPlan::Skip;
     }
     if !smart_barriers_on() || groups.is_null() {
-        return true;
+        return GroupBarrierPlan::Global;
     }
+    use windows::core::Interface;
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_BARRIER_GROUP, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
         D3D12_BARRIER_TYPE_TEXTURE,
     };
-    // D3D12_BARRIER_ACCESS read-only / no-access bits:
-    // VERTEX_BUFFER(0x1) | CONSTANT_BUFFER(0x2) | INDEX_BUFFER(0x4) | DEPTH_STENCIL_READ(0x40) |
-    // SHADER_RESOURCE(0x80) | INDIRECT_ARGUMENT(0x200) | COPY_SOURCE(0x800) | RESOLVE_SOURCE(0x2000) |
-    // RAYTRACING_AS_READ(0x4000) | SHADING_RATE_SOURCE(0x10000) | NO_ACCESS(0x80000000)
     const READ_ONLY_ACCESS: u32 =
         0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x10000 | 0x8000_0000;
     const ACCESS_UAV: u32 = 0x10;
+    const ACCESS_COPY_DEST: u32 = 0x400;
+    const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
     // SAFETY: `groups` points to `count` valid `D3D12_BARRIER_GROUP` structs passed by the title.
     let slice = unsafe { std::slice::from_raw_parts(groups.cast::<D3D12_BARRIER_GROUP>(), count as usize) };
-    let mut needs = false;
+    let mut res = [0u64; 8];
+    let mut n_res = 0usize;
+    let mut global = false;
+    let mut push_res = |raw: u64| -> bool {
+        if raw == 0 {
+            return false;
+        }
+        if res[..n_res].contains(&raw) {
+            return true;
+        }
+        if n_res >= 8 {
+            return false;
+        }
+        res[n_res] = raw;
+        n_res += 1;
+        true
+    };
     for g in slice {
         let n = g.NumBarriers as usize;
         if n == 0 {
@@ -974,9 +1044,16 @@ pub(super) fn barrier_groups_need_uav(count: u32, groups: *const u8) -> bool {
                 if !ptr.is_null() {
                     for b in std::slice::from_raw_parts(ptr, n) {
                         let sync_b = b.SyncBefore.0 as u32;
+                        let sync_a = b.SyncAfter.0 as u32;
                         let acc_b = b.AccessBefore.0 as u32;
-                        if sync_b != 0 && (acc_b == 0 || (acc_b & !READ_ONLY_ACCESS) != 0) {
-                            needs = true;
+                        let acc_a = b.AccessAfter.0 as u32;
+                        if sync_b != 0
+                            && sync_a != 0
+                            && acc_a != ACCESS_NO_ACCESS
+                            && (acc_b == 0 || (acc_b & !READ_ONLY_ACCESS) != 0)
+                        {
+                            note_barrier_xray(0, sync_b, sync_a, acc_b, acc_a, false);
+                            global = true;
                             break;
                         }
                     }
@@ -986,42 +1063,147 @@ pub(super) fn barrier_groups_need_uav(count: u32, groups: *const u8) -> bool {
                 if !ptr.is_null() {
                     for b in std::slice::from_raw_parts(ptr, n) {
                         let sync_b = b.SyncBefore.0 as u32;
+                        let sync_a = b.SyncAfter.0 as u32;
                         let acc_b = b.AccessBefore.0 as u32;
-                        if sync_b != 0 && (acc_b == 0 || (acc_b & !READ_ONLY_ACCESS) != 0) {
-                            needs = true;
-                            break;
+                        let acc_a = b.AccessAfter.0 as u32;
+                        // Buffer copies in Victory complete on CPU / card_before ahead of the list,
+                        // so pure COPY_DEST -> read transitions need no GPU UAV barrier.
+                        if sync_b != 0
+                            && sync_a != 0
+                            && acc_a != ACCESS_NO_ACCESS
+                            && acc_b != ACCESS_COPY_DEST
+                            && (acc_b == 0 || (acc_b & !READ_ONLY_ACCESS) != 0)
+                        {
+                            let raw = b.pResource.as_ref().map_or(0u64, |r| r.as_raw() as u64);
+                            note_barrier_xray(2, sync_b, sync_a, acc_b, acc_a, raw != 0);
+                            if !push_res(raw) {
+                                global = true;
+                                break;
+                            }
                         }
                     }
                 }
             } else if g.Type == D3D12_BARRIER_TYPE_TEXTURE {
-                // Victory already tracks texture state transitions in `ensure_state`;
-                // only UAV writes on textures require a UAV barrier here.
                 let ptr = g.Anonymous.pTextureBarriers;
                 if !ptr.is_null() {
                     for b in std::slice::from_raw_parts(ptr, n) {
                         let sync_b = b.SyncBefore.0 as u32;
+                        let sync_a = b.SyncAfter.0 as u32;
                         let acc_b = b.AccessBefore.0 as u32;
-                        if sync_b != 0 && (acc_b == 0 || (acc_b & ACCESS_UAV) != 0) {
-                            needs = true;
-                            break;
+                        let acc_a = b.AccessAfter.0 as u32;
+                        if sync_b != 0
+                            && sync_a != 0
+                            && acc_a != ACCESS_NO_ACCESS
+                            && (acc_b == 0 || (acc_b & ACCESS_UAV) != 0)
+                        {
+                            let raw = b.pResource.as_ref().map_or(0u64, |r| r.as_raw() as u64);
+                            note_barrier_xray(1, sync_b, sync_a, acc_b, acc_a, raw != 0);
+                            if !push_res(raw) {
+                                global = true;
+                                break;
+                            }
                         }
                     }
                 }
             } else {
-                needs = true;
+                global = true;
             }
         }
-        if needs {
+        if global {
             break;
         }
     }
-    if needs {
-        SMART_BARRIER_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    } else {
+    if global {
+        SMART_BARRIER_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        maybe_log_smart_barriers();
+        GroupBarrierPlan::Global
+    } else if n_res == 0 {
         SMART_BARRIER_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        maybe_log_smart_barriers();
+        GroupBarrierPlan::Skip
+    } else {
+        SMART_BARRIER_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        maybe_log_smart_barriers();
+        GroupBarrierPlan::Scoped(res, n_res)
     }
-    maybe_log_smart_barriers();
-    needs
+}
+
+/// Victory-LSD (Hook #5C): emit per-resource scoped UAV barriers for `resources`
+/// (falling back to a single global NULL UAV barrier if `resources` is empty or
+/// any resource has no single host `ID3D12Resource`).
+#[cfg(windows)]
+pub(super) fn emit_group_uav_barriers(this: This, resources: &[u64]) {
+    let Some(list) = host_list(this) else {
+        return;
+    };
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_UAV_BARRIER,
+    };
+    with_state(this, |_, state| state.synced());
+    if resources.is_empty() {
+        // SAFETY: the same layout; no resource named.
+        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+        // SAFETY: an open list.
+        unsafe { list.list.ResourceBarrier(&[barrier]) };
+        return;
+    }
+    let mut kept_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
+    let mut uavs: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(resources.len());
+    let mut fallback_global = false;
+    for &r in resources {
+        let res = r as This;
+        if let Some(twin) = crate::resource::twin_resource(res) {
+            uavs.push(D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        // SAFETY: borrowed pointer; texture twin lives at least through ResourceBarrier.
+                        pResource: unsafe { std::mem::transmute_copy(twin) },
+                    }),
+                },
+            });
+        } else if let Some(tex) = crate::resource::host_resource(res) {
+            uavs.push(D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        // SAFETY: borrowed pointer; host texture lives at least through ResourceBarrier.
+                        pResource: unsafe { std::mem::transmute_copy(tex) },
+                    }),
+                },
+            });
+        } else if let Some((ptr, len)) = crate::resource::buffer_bytes(res)
+            && let Some(shadow) = crate::shadow::peek(ptr as u64, len)
+        {
+            uavs.push(D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                        // SAFETY: borrowed pointer; `kept_shadows` keeps `Arc<Shadow>` alive past ResourceBarrier.
+                        pResource: unsafe { std::mem::transmute_copy(&shadow.buffer) },
+                    }),
+                },
+            });
+            kept_shadows.push(shadow);
+        } else {
+            fallback_global = true;
+            break;
+        }
+    }
+    if fallback_global || uavs.is_empty() {
+        // SAFETY: the same layout; no resource named.
+        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+        // SAFETY: an open list.
+        unsafe { list.list.ResourceBarrier(&[barrier]) };
+    } else {
+        // SAFETY: an open list and live borrowed host resources.
+        unsafe { list.list.ResourceBarrier(&uavs) };
+    }
+    drop(kept_shadows);
 }
 
 /// Returns the console's barrier "actions" (none).
@@ -2477,16 +2659,10 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         }
     }
     #[cfg(windows)]
-    if count > 0
-        && (groups.is_null() || barrier_groups_need_uav(count, groups))
-        && let Some(list) = host_list(this)
-    {
-        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-        with_state(this, |_, state| state.synced());
-        // SAFETY: the same layout; no resource named.
-        let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
-        // SAFETY: an open list.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
+    match plan_barrier_groups(count, groups) {
+        GroupBarrierPlan::Skip => {}
+        GroupBarrierPlan::Global => emit_group_uav_barriers(this, &[]),
+        GroupBarrierPlan::Scoped(res, n) => emit_group_uav_barriers(this, &res[..n]),
     }
     #[cfg(not(windows))]
     let _ = (this, count, groups);

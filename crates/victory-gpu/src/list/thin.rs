@@ -565,10 +565,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     0
 }
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
-    if count == 0 || !super::barrier_groups_need_uav(count, groups) {
-        return;
+    match super::plan_barrier_groups(count, groups) {
+        super::GroupBarrierPlan::Skip => {}
+        super::GroupBarrierPlan::Global => front(this).put(BARRIER_GROUPS, &[0]),
+        super::GroupBarrierPlan::Scoped(res, n) => front(this).put(BARRIER_GROUPS, &res[..n]),
     }
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -748,7 +749,13 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS => {
+                if w.len() == 1 && w[0] == 0 {
+                    super::emit_group_uav_barriers(list, &[]);
+                } else {
+                    super::emit_group_uav_barriers(list, w);
+                }
+            }
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),
