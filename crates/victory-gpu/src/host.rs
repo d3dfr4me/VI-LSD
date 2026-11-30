@@ -504,6 +504,11 @@ fn sweep() {
     crate::resource::let_go_idle();
 }
 
+/// Whether `VICTORY_SEND_OWN` is enabled (true by default).
+pub(crate) fn send_own() -> bool {
+    send::own()
+}
+
 /// The number of the newest submission begun, and of the newest of which all
 /// before it have finished too.
 pub(crate) fn submissions() -> (u64, u64) {
@@ -5026,7 +5031,9 @@ impl Host {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        if own.is_none() {
+                        if own.is_none()
+                            && let Some(staging) = staging
+                        {
                             for &(a, b) in ranges {
                                 list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             }

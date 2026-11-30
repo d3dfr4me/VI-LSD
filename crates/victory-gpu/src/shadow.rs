@@ -16,7 +16,7 @@
 //! indexed heaps keep what their first use copied.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -124,8 +124,21 @@ pub(crate) struct Shadow {
 struct Card {
     /// The CPU's side, in the PC's memory: what `data` maps. Title memory
     /// is copied into it as into any copy, and what changed in it goes to
-    /// the card's side before the next submission.
-    staging: ID3D12Resource,
+    /// the card's side before the next submission. `None` when backed by
+    /// lazy `VirtualAlloc` (`valloc_base != 0`, `VICTORY_LSD_LAZY_STAGING=1`).
+    staging: Option<ID3D12Resource>,
+    /// Private `VirtualAlloc` base address when `VICTORY_LSD_LAZY_STAGING=1`
+    /// backs this carded buffer without a D3D12 Shared GPU Memory resource.
+    valloc_base: usize,
+    /// Whether the `valloc_base` reservation is currently `MEM_COMMIT`ted.
+    valloc_committed: AtomicBool,
+    /// Whether `valloc_base` was ever `MEM_DECOMMIT`ted (so `card_make_before`
+    /// knows to re-sync from title memory if shaders later declare writes).
+    valloc_was_decommitted: AtomicBool,
+    /// Serializes `MEM_COMMIT` / `MEM_DECOMMIT` transitions on `valloc_base`.
+    valloc_lock: Mutex<()>,
+    /// Monotonic ms timestamp when this card was created or last dirtied.
+    last_dirty_ms: AtomicU64,
     /// The card side's bytes as they were when the submission's shaders
     /// started, in the card's memory too: made when shader writes are
     /// first declared for the copy, and compared with the card's side, on
@@ -147,6 +160,25 @@ struct Card {
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
 }
+
+/// Victory-LSD (Hook #2): back `Card::staging` for carded `BUFFERS` with
+/// private `VirtualAlloc` memory instead of permanent D3D12 Shared GPU Memory,
+/// and `MEM_DECOMMIT` idle read-only buffers after 2 s (`VICTORY_LSD_LAZY_STAGING=1`).
+pub(crate) fn lazy_staging() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_LAZY_STAGING").is_some_and(|v| v == "1"))
+}
+
+fn lazy_now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+static LAZY_STAGING_COUNT: AtomicU64 = AtomicU64::new(0);
+static LAZY_STAGING_COMMITTED_BYTES: AtomicU64 = AtomicU64::new(0);
+static LAZY_STAGING_DECOMMITTED_BYTES: AtomicU64 = AtomicU64::new(0);
+static LAZY_STAGING_RECOMMITS: AtomicU64 = AtomicU64::new(0);
+static LAZY_STAGING_LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the host copies of big title buffers are in the card's own
 /// memory (on by default since run 75 showed it holds: the BVH skinning
@@ -2542,6 +2574,7 @@ pub(crate) fn flush_ring_dirty() {
         if runs.is_empty() {
             return;
         }
+        shadow.ensure_staging_committed();
         let sstart = shadow.start as usize;
         let slen = shadow.len as usize;
         for &(off, len) in runs.iter() {
@@ -3076,6 +3109,23 @@ impl Drop for Shadow {
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
             }
+            if card.valloc_base != 0 {
+                LAZY_STAGING_COUNT.fetch_sub(1, Ordering::Relaxed);
+                if card.valloc_committed.load(Ordering::Relaxed) {
+                    LAZY_STAGING_COMMITTED_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                } else {
+                    LAZY_STAGING_DECOMMITTED_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                }
+                // SAFETY: `valloc_base` was allocated by `VirtualAlloc(MEM_RESERVE | MEM_COMMIT)`
+                // and `Shadow` is being dropped with no remaining references.
+                unsafe {
+                    windows_sys::Win32::System::Memory::VirtualFree(
+                        card.valloc_base as *mut _,
+                        0,
+                        windows_sys::Win32::System::Memory::MEM_RELEASE,
+                    );
+                }
+            }
         }
     }
 }
@@ -3380,7 +3430,93 @@ pub(crate) fn window_use() -> [u64; 8] {
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
+/// Victory-LSD (Hook #2): decommit private `VirtualAlloc` staging buffers for
+/// carded `BUFFERS` that have been idle for >= 2 s with no shader writes
+/// (`before.is_none()`), no pending dirty ranges, and not `changes_only` / giant heap.
+fn trim_idle_staging() {
+    if !lazy_staging() {
+        return;
+    }
+    let now = lazy_now_ms();
+    let candidates: Vec<Arc<Shadow>> = {
+        let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+        map.values()
+            .filter_map(|e| e.shadow.as_ref())
+            .filter(|s| {
+                !s.is_giant_heap()
+                    && !s.changes_only.load(Ordering::Relaxed)
+                    && s.card.as_ref().is_some_and(|c| {
+                        c.valloc_base != 0
+                            && c.valloc_committed.load(Ordering::Acquire)
+                            && now.saturating_sub(c.last_dirty_ms.load(Ordering::Relaxed)) >= 2000
+                            && !c.touched.load(Ordering::Acquire)
+                    })
+            })
+            .cloned()
+            .collect()
+    };
+    for shadow in candidates {
+        let Some(card) = &shadow.card else {
+            continue;
+        };
+        if shadow.changes_only.load(Ordering::Acquire) {
+            continue;
+        }
+        // Lock order: before -> valloc_lock -> dirty (matches card_make_before).
+        let before = card.before.lock().unwrap_or_else(|e| e.into_inner());
+        if before.is_some() {
+            continue;
+        }
+        let _vlock = card.valloc_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !card.valloc_committed.load(Ordering::Acquire) {
+            continue;
+        }
+        if card.touched.load(Ordering::Acquire) {
+            continue;
+        }
+        let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+        if !dirty.is_empty() {
+            continue;
+        }
+        drop(dirty);
+        // SAFETY: `valloc_base` is our private `VirtualAlloc` reservation of `card.size` bytes;
+        // `before` is None (no shader writes / no relay thread access), `dirty` is empty,
+        // `touched` is false, and `let_go_idle` runs serialized with submissions.
+        unsafe {
+            windows_sys::Win32::System::Memory::VirtualFree(
+                card.valloc_base as *mut _,
+                card.size as usize,
+                windows_sys::Win32::System::Memory::MEM_DECOMMIT,
+            );
+        }
+        card.valloc_was_decommitted.store(true, Ordering::Release);
+        card.valloc_committed.store(false, Ordering::Release);
+        LAZY_STAGING_COMMITTED_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+        LAZY_STAGING_DECOMMITTED_BYTES.fetch_add(card.size, Ordering::Relaxed);
+    }
+    let last_log = LAZY_STAGING_LAST_LOG_MS.load(Ordering::Relaxed);
+    if now >= last_log + 15_000
+        && LAZY_STAGING_LAST_LOG_MS
+            .compare_exchange(last_log, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        let count = LAZY_STAGING_COUNT.load(Ordering::Relaxed);
+        let decommitted = LAZY_STAGING_DECOMMITTED_BYTES.load(Ordering::Relaxed);
+        let committed = LAZY_STAGING_COMMITTED_BYTES.load(Ordering::Relaxed);
+        let recommits = LAZY_STAGING_RECOMMITS.load(Ordering::Relaxed);
+        tracing::info!(
+            target: "victory_gpu::host",
+            valloc = count,
+            decommitted_mb = format_args!("{:.1}", decommitted as f64 / (1024.0 * 1024.0)),
+            committed_mb = format_args!("{:.1}", committed as f64 / (1024.0 * 1024.0)),
+            recommits,
+            "[LSD-LAZY-STAGING]"
+        );
+    }
+}
+
 pub(crate) fn let_go_idle() {
+    trim_idle_staging();
     const IDLE_FRAMES: u64 = 4;
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
@@ -4237,6 +4373,7 @@ impl Shadow {
             let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
             let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
             let held = if self.card.is_some() {
+                self.ensure_staging_committed();
                 self.data as usize
             } else {
                 before.as_mut().map_or(0, |snapshot| snapshot.as_mut_ptr() as usize)
@@ -4601,6 +4738,7 @@ impl Shadow {
         static DIFFERING: Mutex<Option<std::collections::HashMap<usize, u32>>> = Mutex::new(None);
         static SAID: AtomicU64 = AtomicU64::new(0);
         let start = self.start as usize;
+        self.ensure_staging_committed();
         let mut title = [0u8; SAMPLE];
         let mut at = from;
         while at < to {
@@ -4781,6 +4919,7 @@ impl Shadow {
     /// 4 KiB that title memory and the CPU's side have alike are left as they
     /// are, and nothing of them is sent ([`land_echo`]).
     fn take_landed(&self, from: usize, to: usize) -> usize {
+        self.ensure_staging_committed();
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -4852,6 +4991,7 @@ impl Shadow {
             return self.copy(from, to);
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
+        self.ensure_staging_committed();
         let start = self.start as usize;
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
@@ -4890,6 +5030,7 @@ impl Shadow {
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
+        self.ensure_staging_committed();
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
@@ -4940,6 +5081,46 @@ impl Shadow {
         self.card_changed_runs(std::iter::once((from, to)));
     }
 
+    /// Ensures a lazy `VirtualAlloc` staging buffer (`VICTORY_LSD_LAZY_STAGING=1`)
+    /// is `MEM_COMMIT`ted before touching `self.data`. 1 ns lock-free fast path.
+    #[inline]
+    fn ensure_staging_committed(&self) {
+        let Some(card) = &self.card else {
+            return;
+        };
+        if card.valloc_base == 0 || card.valloc_committed.load(Ordering::Acquire) {
+            return;
+        }
+        self.ensure_staging_committed_cold(card);
+    }
+
+    #[cold]
+    fn ensure_staging_committed_cold(&self, card: &Card) {
+        let _guard = card.valloc_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if card.valloc_committed.load(Ordering::Acquire) {
+            return;
+        }
+        // SAFETY: `valloc_base` was reserved via `VirtualAlloc(MEM_RESERVE)` with `card.size` bytes
+        // and is not released until `Shadow::drop`.
+        let p = unsafe {
+            windows_sys::Win32::System::Memory::VirtualAlloc(
+                card.valloc_base as *const _,
+                card.size as usize,
+                windows_sys::Win32::System::Memory::MEM_COMMIT,
+                windows_sys::Win32::System::Memory::PAGE_READWRITE,
+            )
+        };
+        assert!(
+            !p.is_null(),
+            "Victory-LSD: VirtualAlloc(MEM_COMMIT, {} bytes) failed on lazy staging buffer",
+            card.size
+        );
+        card.valloc_committed.store(true, Ordering::Release);
+        LAZY_STAGING_RECOMMITS.fetch_add(1, Ordering::Relaxed);
+        LAZY_STAGING_COMMITTED_BYTES.fetch_add(card.size, Ordering::Relaxed);
+        LAZY_STAGING_DECOMMITTED_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+    }
+
     /// [`Shadow::card_changed`] of each of `runs`.
     fn card_changed_runs(&self, runs: impl Iterator<Item = (usize, usize)>) {
         let Some(card) = &self.card else {
@@ -4948,6 +5129,9 @@ impl Shadow {
         let mut runs = runs.filter(|r| r.0 < r.1).peekable();
         if runs.peek().is_none() {
             return;
+        }
+        if card.valloc_base != 0 {
+            card.last_dirty_ms.store(lazy_now_ms(), Ordering::Relaxed);
         }
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
         push_dirty_runs(&mut dirty, runs);
@@ -4978,6 +5162,7 @@ impl Shadow {
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
         let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
         if self.card.is_some() {
+            self.ensure_staging_committed();
             // SAFETY: inside the mapping of the CPU's side, in a range no
             // refresh writes; the lock keeps the landing out.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
@@ -4990,6 +5175,7 @@ impl Shadow {
 
     /// Of a copy in the card's memory: where its CPU side is.
     pub(crate) fn card_data(&self) -> *const u8 {
+        self.ensure_staging_committed();
         self.data
     }
 
@@ -5000,6 +5186,7 @@ impl Shadow {
         if self.card.is_none() || at >= to {
             return Vec::new();
         }
+        self.ensure_staging_committed();
         // SAFETY: inside the mapping; the caller holds the submission lock,
         // under which it is written but for what is being landed.
         unsafe { std::slice::from_raw_parts(self.data.add(at).cast_const(), to - at) }.to_vec()
@@ -5011,12 +5198,13 @@ impl Shadow {
         self.card.as_ref().map_or_else(Vec::new, |c| c.dirty.lock().unwrap_or_else(|e| e.into_inner()).clone())
     }
 
-    /// Of a copy in the card's memory: the CPU's side (PC memory), the
-    /// card side's bytes from before if made yet, and their size.
-    pub(crate) fn card_sides(&self) -> Option<(&ID3D12Resource, Option<ID3D12Resource>, u64)> {
+    /// Of a copy in the card's memory: the CPU's side (PC memory, `None` when
+    /// backed by lazy `VirtualAlloc`), the card side's bytes from before if
+    /// made yet, and their size.
+    pub(crate) fn card_sides(&self) -> Option<(Option<&ID3D12Resource>, Option<ID3D12Resource>, u64)> {
         let card = self.card.as_ref()?;
         let before = card.before.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        Some((&card.staging, before, card.size))
+        Some((card.staging.as_ref(), before, card.size))
     }
 
     /// Shader writes are declared for a copy in the card's memory: makes
@@ -5031,6 +5219,12 @@ impl Shadow {
         let mut before = card.before.lock().unwrap_or_else(|e| e.into_inner());
         if before.is_some() {
             return false;
+        }
+        self.ensure_staging_committed();
+        if card.valloc_base != 0 && card.valloc_was_decommitted.swap(false, Ordering::AcqRel) {
+            // Re-sync CPU staging from title memory so the first shader-write merge
+            // compares against real buffer contents rather than zeroed decommitted pages.
+            crate::host::copy_mapped(self.data, self.start as *const u8, self.len as usize, false);
         }
         *before = make(card.size);
         if before.is_some() {
@@ -5135,6 +5329,7 @@ impl Shadow {
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
         }
+        self.ensure_staging_committed();
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
         let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
@@ -5201,6 +5396,7 @@ impl Shadow {
             return 0;
         }
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure_staging_committed();
         // SAFETY: inside the mapping (checked above). The offsets are in a
         // range declared and not done with, which no refresh writes; what
         // does write it (the title's bytes put in under shader writes)
@@ -5248,7 +5444,12 @@ impl Shadow {
         let mut shadow = Shadow::new(none(), data, 0, start, len);
         if card {
             shadow.card = Some(Card {
-                staging: none(),
+                staging: Some(none()),
+                valloc_base: 0,
+                valloc_committed: AtomicBool::new(false),
+                valloc_was_decommitted: AtomicBool::new(false),
+                valloc_lock: Mutex::new(()),
+                last_dirty_ms: AtomicU64::new(0),
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
@@ -5316,6 +5517,7 @@ impl Shadow {
             skip
         };
         let skip = if skip.is_empty() { skip } else { joined(skip) };
+        self.ensure_staging_committed();
         let mut parts: Vec<(usize, usize)> = Vec::new();
         let mut put = 0;
         for &(lo, hi, now) in pieces {
@@ -5438,12 +5640,17 @@ mod land_tests {
         unsafe { std::ptr::write_bytes(data, 0, len) };
         let mut shadow = Shadow::new(buffer.clone(), data, 0, title as u64, len as u64);
         shadow.card = Some(Card {
-            staging: buffer,
+            staging: Some(buffer),
+            valloc_base: 0,
+            valloc_committed: AtomicBool::new(false),
+            valloc_was_decommitted: AtomicBool::new(false),
+            valloc_lock: Mutex::new(()),
+            last_dirty_ms: std::sync::atomic::AtomicU64::new(0),
             before: Mutex::default(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
-                touched: Default::default(),
-                me: std::sync::OnceLock::new(),
+            touched: Default::default(),
+            me: std::sync::OnceLock::new(),
             size: len as u64,
         });
         Some(shadow)
@@ -5897,30 +6104,81 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
-        let (buffer, data) = host()?.shared_buffer(size)?;
-        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
-        // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
-            Some(on_card) => {
-                crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
+        // memory. With `VICTORY_LSD_LAZY_STAGING=1` + `VICTORY_SEND_OWN=1`
+        // (and `!send_changed()`), back the CPU side with private `VirtualAlloc`
+        // instead of permanent D3D12 Shared GPU Memory so idle read-only buffers
+        // can be `MEM_DECOMMIT`ted.
+        let use_lazy = lazy_staging() && crate::host::send_own() && !send_changed();
+        let (buffer, data, card) = if let Some(on_card) = card_for(size) {
+            crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
+            if use_lazy {
+                tracing::info!(
+                    start = format_args!("{:#x}", key.0),
+                    len,
+                    "a buffer's host copy is in the card's memory (lazy VirtualAlloc staging)"
+                );
+                // SAFETY: plain private `VirtualAlloc` reservation + initial commit.
+                let ptr = unsafe {
+                    windows_sys::Win32::System::Memory::VirtualAlloc(
+                        std::ptr::null(),
+                        size as usize,
+                        windows_sys::Win32::System::Memory::MEM_RESERVE | windows_sys::Win32::System::Memory::MEM_COMMIT,
+                        windows_sys::Win32::System::Memory::PAGE_READWRITE,
+                    )
+                } as *mut u8;
+                if ptr.is_null() {
+                    CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+                    return None;
+                }
+                LAZY_STAGING_COUNT.fetch_add(1, Ordering::Relaxed);
+                LAZY_STAGING_COMMITTED_BYTES.fetch_add(size, Ordering::Relaxed);
+                let card = Card {
+                    staging: None,
+                    valloc_base: ptr as usize,
+                    valloc_committed: AtomicBool::new(true),
+                    valloc_was_decommitted: AtomicBool::new(false),
+                    valloc_lock: Mutex::new(()),
+                    last_dirty_ms: AtomicU64::new(lazy_now_ms()),
+                    before: Mutex::default(),
+                    dirty: Mutex::default(),
+                    sent: Mutex::default(),
+                    touched: Default::default(),
+                    me: std::sync::OnceLock::new(),
+                    size,
+                };
+                (on_card, ptr, Some(card))
+            } else {
+                let Some((staging, data)) = host().and_then(|h| h.shared_buffer(size)) else {
+                    CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+                    return None;
+                };
+                crate::host::name(&staging, || format!("title buffer {:#x}+{len:#x}", key.0));
                 tracing::info!(
                     start = format_args!("{:#x}", key.0),
                     len,
                     "a buffer's host copy is in the card's memory"
                 );
                 let card = Card {
-                    staging: buffer,
+                    staging: Some(staging),
+                    valloc_base: 0,
+                    valloc_committed: AtomicBool::new(false),
+                    valloc_was_decommitted: AtomicBool::new(false),
+                    valloc_lock: Mutex::new(()),
+                    last_dirty_ms: AtomicU64::new(0),
                     before: Mutex::default(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
-                touched: Default::default(),
-                me: std::sync::OnceLock::new(),
+                    touched: Default::default(),
+                    me: std::sync::OnceLock::new(),
                     size,
                 };
-                (on_card, Some(card))
+                (on_card, data, Some(card))
             }
-            None => (buffer, None),
+        } else {
+            let (buffer, data) = host()?.shared_buffer(size)?;
+            crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+            (buffer, data, None)
         };
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -6142,7 +6400,12 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
-        staging,
+        staging: Some(staging),
+        valloc_base: 0,
+        valloc_committed: AtomicBool::new(false),
+        valloc_was_decommitted: AtomicBool::new(false),
+        valloc_lock: Mutex::new(()),
+        last_dirty_ms: AtomicU64::new(0),
         before: Mutex::default(),
         dirty: Mutex::default(),
         sent: Mutex::default(),
@@ -6232,7 +6495,12 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
-                staging: buffer,
+                staging: Some(buffer),
+                valloc_base: 0,
+                valloc_committed: AtomicBool::new(false),
+                valloc_was_decommitted: AtomicBool::new(false),
+                valloc_lock: Mutex::new(()),
+                last_dirty_ms: AtomicU64::new(0),
                 before: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
