@@ -503,6 +503,38 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+
+    // Victory-LSD: opt-in 5-second RAM & Shared GPU Memory X-ray (`VICTORY_LSD_RAM_XRAY=1`).
+    static RAM_XRAY_ON: OnceLock<bool> = OnceLock::new();
+    let ram_xray = *RAM_XRAY_ON.get_or_init(|| {
+        std::env::var_os("VICTORY_LSD_RAM_XRAY").is_some_and(|v| v == "1")
+    });
+    if ram_xray {
+        static LAST_RAM_XRAY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let last_x = LAST_RAM_XRAY.load(Ordering::Relaxed);
+        if now >= last_x + 5000
+            && LAST_RAM_XRAY
+                .compare_exchange(last_x, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            let b = crate::shadow::lsd_ram_breakdown();
+            let tex_stg = crate::texture::live_staging_bytes();
+            let alive_scratch = ALIVE[2].load(Ordering::Relaxed);
+            let lists_alive = LISTS[0].load(Ordering::Relaxed);
+            let retired_cnt = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();
+            let mib = |x: u64| x >> 20;
+            tracing::info!(
+                target: "victory_gpu::host",
+                "[LSD-RAM-XRAY] buf_l0={}MB buf_vram={}MB | loose(cnt={} sys={}MB bar={}MB >=1M={}MB unsized={}MB asked={}MB | pin: arc={}MB unmap={}MB com={}MB recent={}MB evict={}MB) | scratch={}MB tex_stg={}MB | valloc_pin(before={}MB other={}MB max1={}MB) | lists={} retired={}",
+                mib(b.buf_l0_sysram), mib(b.buf_card_vram),
+                b.loose_cnt, mib(b.loose_sys), mib(b.loose_bar), mib(b.loose_4m), mib(b.loose_unsized), mib(b.loose_asked),
+                mib(b.loose_pin_arc), mib(b.loose_unmap_pin), mib(b.loose_pin_com), mib(b.loose_pin_recent), mib(b.loose_evictable),
+                mib(alive_scratch), mib(tex_stg),
+                mib(b.valloc_before), mib(b.valloc_other), mib(b.valloc_max1),
+                lists_alive, retired_cnt
+            );
+        }
+    }
 }
 
 /// Whether `VICTORY_SEND_OWN` is enabled (true by default).

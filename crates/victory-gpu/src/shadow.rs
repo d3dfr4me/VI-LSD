@@ -400,6 +400,103 @@ fn carded(shadow: &Arc<Shadow>) {
 /// bytes; the waits for the card the fetches added and their microseconds.
 pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// Victory-LSD: once-every-5s RAM & Shared GPU Memory breakdown across `BUFFERS` and `LOOSE`.
+#[derive(Default)]
+pub(crate) struct LsdRamBreakdown {
+    pub(crate) buf_card_vram: u64,
+    pub(crate) buf_l0_sysram: u64,
+    pub(crate) buf_inplace: u64,
+    pub(crate) loose_cnt: u64,
+    pub(crate) loose_bar: u64,
+    pub(crate) loose_sys: u64,
+    pub(crate) loose_4m: u64,
+    pub(crate) loose_asked: u64,
+    pub(crate) loose_pin_arc: u64,
+    pub(crate) loose_pin_com: u64,
+    pub(crate) loose_pin_recent: u64,
+    pub(crate) loose_evictable: u64,
+    pub(crate) loose_unsized: u64,
+    pub(crate) loose_unmap_pin: u64,
+    pub(crate) before_vec: u64,
+    pub(crate) valloc_before: u64,
+    pub(crate) valloc_chgonly: u64,
+    pub(crate) valloc_other: u64,
+    pub(crate) valloc_max1: u64,
+}
+
+pub(crate) fn lsd_ram_breakdown() -> LsdRamBreakdown {
+    let mut out = LsdRamBreakdown::default();
+    {
+        let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+        for e in map.values() {
+            let Some(s) = e.shadow.as_ref() else { continue };
+            if let Some(c) = s.card.as_ref() {
+                out.buf_card_vram += s.len;
+                if c.valloc_base != 0 && c.valloc_committed.load(Ordering::Relaxed) {
+                    if c.before_made.load(Ordering::Relaxed) {
+                        out.valloc_before += c.size;
+                    } else if s.changes_only.load(Ordering::Relaxed) {
+                        out.valloc_chgonly += c.size;
+                    } else {
+                        out.valloc_other += c.size;
+                    }
+                    out.valloc_max1 = out.valloc_max1.max(c.size);
+                }
+            } else if s.place.is_some() {
+                out.buf_inplace += s.len;
+            } else {
+                out.buf_l0_sysram += s.len;
+            }
+            if let Ok(b) = s.before.try_lock()
+                && let Some(v) = b.as_ref()
+            {
+                out.before_vec += v.capacity() as u64;
+            }
+        }
+    }
+    {
+        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        for s in loose.values() {
+            out.loose_cnt += 1;
+            if s.mapped {
+                out.loose_bar += s.len;
+            } else if s.card.is_none() && s.place.is_none() {
+                out.loose_sys += s.len;
+                if s.len >= (1 << 20) {
+                    out.loose_4m += s.len;
+                }
+                let lo = s.asked[0].load(Ordering::Relaxed);
+                let hi = s.asked[1].load(Ordering::Relaxed);
+                if hi > lo {
+                    out.loose_asked += (hi - lo).min(s.len);
+                }
+                if s.unsized_asks.load(Ordering::Relaxed) > 0 {
+                    out.loose_unsized += s.len;
+                }
+                if Arc::strong_count(s) > 1 {
+                    out.loose_pin_arc += s.len;
+                    if crate::inplace::shown_runs(s.start as usize, s.len as usize).is_empty() {
+                        out.loose_unmap_pin += s.len;
+                    }
+                } else if crate::host::references(&s.buffer) > 1 {
+                    out.loose_pin_com += s.len;
+                } else if !crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, 4) {
+                    out.loose_pin_recent += s.len;
+                } else {
+                    out.loose_evictable += s.len;
+                }
+            }
+            if let Ok(b) = s.before.try_lock()
+                && let Some(v) = b.as_ref()
+            {
+                out.before_vec += v.capacity() as u64;
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn live_span_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
@@ -794,6 +891,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
                 continue;
             }
             done += hi - lo;
+            shadow.ensure_staging_committed();
             // SAFETY: inside the mapping; nothing is in the air and the
             // submission lock is held.
             let held = unsafe { std::slice::from_raw_parts(shadow.data.add(lo - start).cast_const(), hi - lo) };
@@ -6243,12 +6341,15 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     len,
                     "a buffer's host copy is in the card's memory (lazy VirtualAlloc staging)"
                 );
-                // SAFETY: plain private `VirtualAlloc` reservation + initial commit.
+                // SAFETY: plain private `VirtualAlloc` reservation only; pages are
+                // `MEM_COMMIT`ted lazily on first `ensure_staging_committed()` touch so
+                // `direct_upload_eligible()` buffers (including the 174 MiB giant heap)
+                // never consume private RAM for unused `Card::staging`.
                 let ptr = unsafe {
                     windows_sys::Win32::System::Memory::VirtualAlloc(
                         std::ptr::null(),
                         size as usize,
-                        windows_sys::Win32::System::Memory::MEM_RESERVE | windows_sys::Win32::System::Memory::MEM_COMMIT,
+                        windows_sys::Win32::System::Memory::MEM_RESERVE,
                         windows_sys::Win32::System::Memory::PAGE_READWRITE,
                     )
                 } as *mut u8;
@@ -6257,12 +6358,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     return None;
                 }
                 LAZY_STAGING_COUNT.fetch_add(1, Ordering::Relaxed);
-                LAZY_STAGING_COMMITTED_BYTES.fetch_add(size, Ordering::Relaxed);
+                LAZY_STAGING_DECOMMITTED_BYTES.fetch_add(size, Ordering::Relaxed);
                 let card = Card {
                     staging: None,
                     valloc_base: ptr as usize,
-                    valloc_committed: AtomicBool::new(true),
-                    valloc_was_decommitted: AtomicBool::new(false),
+                    valloc_committed: AtomicBool::new(false),
+                    valloc_was_decommitted: AtomicBool::new(true),
             before_made: AtomicBool::new(false),
             skipped_staging: AtomicBool::new(false),
                     valloc_lock: Mutex::new(()),
@@ -6362,6 +6463,18 @@ fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
         let kb = std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        grid(kb)
+    })
+}
+
+/// Victory-LSD (Hook #6B): configurable grid for unsized (`len <= 1`) `LOOSE`
+/// windows (`VICTORY_LSD_UNSIZED_WINDOW_KB=<64..=4096>`, default 4096 = 4 MiB).
+fn unsized_window() -> u64 {
+    static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *GRID.get_or_init(|| {
+        let kb = std::env::var("VICTORY_LSD_UNSIZED_WINDOW_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
         grid(kb)
     })
 }
@@ -6554,7 +6667,7 @@ static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
-    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    let named = window_of(address, end, if unsized_ask { unsized_window() } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)

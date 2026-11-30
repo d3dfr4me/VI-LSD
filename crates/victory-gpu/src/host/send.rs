@@ -150,6 +150,11 @@ pub(super) fn trim() {
     drop(freed);
 }
 
+/// Live bytes currently held in `send::SPARE` (for `[LSD-RAM-XRAY]`).
+pub(super) fn spare_bytes() -> u64 {
+    SPARE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|m| m.size).sum()
+}
+
 /// Whether the memory lies in the card's memory, written by the CPU through
 /// the bus (`VICTORY_SEND_BAR=1`): the copies on the card's drawing queue, which
 /// nothing overlaps, then cross no bus. In a captured frame they took 5.4 ms of

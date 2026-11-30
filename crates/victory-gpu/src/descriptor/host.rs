@@ -3665,9 +3665,15 @@ impl HostHeap {
             std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through
-        // this slot.
+        // this slot, except dynamic slots (`index >= self.count`) which are
+        // only handed out after `tables_done()` confirmed their previous GPU
+        // submission completed.
         if let Some(old) = old {
-            crate::host::retire_resource(old);
+            if fast_dynamic_drop() && index >= self.count && crate::host::references(&old) > 1 {
+                drop(old);
+            } else {
+                crate::host::retire_resource(old);
+            }
         }
     }
 
@@ -3687,9 +3693,15 @@ impl HostHeap {
             std::mem::replace(&mut *slot, resource.cloned())
         };
         // A running submission may still read the old resource through
-        // this slot.
+        // this slot, except dynamic slots (`index >= self.count`) which are
+        // only handed out after `tables_done()` confirmed their previous GPU
+        // submission completed.
         if let Some(old) = old {
-            crate::host::retire_resource(old);
+            if fast_dynamic_drop() && index >= self.count && crate::host::references(&old) > 1 {
+                drop(old);
+            } else {
+                crate::host::retire_resource(old);
+            }
         }
     }
 
@@ -4412,6 +4424,13 @@ pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
 fn view_extent() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_EXTENT").is_none_or(|v| v != "0"))
+}
+
+/// Victory-LSD (Hook #6C): drop overwritten dynamic descriptor slot references
+/// directly when `references(&old) > 1` instead of queuing them into `RETIRED`.
+fn fast_dynamic_drop() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_FAST_DYNAMIC_DROP").is_some_and(|v| v == "1"))
 }
 
 /// The host copy buffer view `view` reads, and the title range (address,
