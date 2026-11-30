@@ -466,6 +466,22 @@ fn sweep() {
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
+    if crate::lsd_xray::unmap_evict_on() && crate::lsd_xray::has_unmapped() {
+        static LAST_UNMAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let last_u = LAST_UNMAP.load(Ordering::Relaxed);
+        if now >= last_u + 100
+            && LAST_UNMAP
+                .compare_exchange(last_u, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            let ranges = crate::lsd_xray::drain_unmapped();
+            if !ranges.is_empty() {
+                let (sc, sb) = crate::shadow::let_go_unmapped(&ranges);
+                let (tc, tb) = crate::resource::let_go_unmapped(&ranges);
+                crate::lsd_xray::record_unmap_evict(sc, sb, tc, tb);
+            }
+        }
+    }
     let last = LAST.load(Ordering::Relaxed);
     if now < last + 1000
         || LAST
@@ -483,14 +499,6 @@ fn sweep() {
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
-    if crate::lsd_xray::unmap_evict_on() {
-        let ranges = crate::lsd_xray::drain_unmapped();
-        if !ranges.is_empty() {
-            let (sc, sb) = crate::shadow::let_go_unmapped(&ranges);
-            let (tc, tb) = crate::resource::let_go_unmapped(&ranges);
-            crate::lsd_xray::record_unmap_evict(sc, sb, tc, tb);
-        }
-    }
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();

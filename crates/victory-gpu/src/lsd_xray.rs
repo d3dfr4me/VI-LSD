@@ -11,7 +11,7 @@
 //!    bytes compared & merged, broken down by write-combined vs cacheable and card vs host.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -32,6 +32,12 @@ pub fn unmap_evict_on() -> bool {
 fn unmapped_queue() -> &'static Mutex<Vec<(u64, u64)>> {
     static Q: OnceLock<Mutex<Vec<(u64, u64)>>> = OnceLock::new();
     Q.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+static HAS_UNMAPPED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn has_unmapped() -> bool {
+    HAS_UNMAPPED.load(Ordering::Acquire)
 }
 
 static UNMAP_EVICT_STATS: [AtomicU64; 10] = [
@@ -65,17 +71,20 @@ pub fn push_unmapped(start: u64, len: u64) {
         && last.1 == start
     {
         last.1 = end;
+        HAS_UNMAPPED.store(true, Ordering::Release);
         return;
     }
     if q.len() < 8192 {
         q.push((start, end));
+        HAS_UNMAPPED.store(true, Ordering::Release);
     }
 }
 
-/// Drain and coalesce unmapped VA ranges for the 1-second sweep.
+/// Drain and coalesce unmapped VA ranges for the fast 100 ms unmap sweep.
 pub(crate) fn drain_unmapped() -> Vec<(u64, u64)> {
     let mut ranges = {
         let mut q = unmapped_queue().lock().unwrap_or_else(|e| e.into_inner());
+        HAS_UNMAPPED.store(false, Ordering::Relaxed);
         if q.is_empty() {
             return Vec::new();
         }
