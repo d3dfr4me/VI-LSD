@@ -240,31 +240,65 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     }
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    let mut work: Vec<(usize, &[(usize, usize)], usize, Option<(usize, usize, usize)>)> = Vec::new();
+    let ring_direct = crate::lsd_xray::ring_hook_on() && !crate::host::upcheck::on();
+    let ring_bounds = ring_direct.then(crate::lsd_xray::ring_range).flatten();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        let sstart = shadow.span().0 as usize;
+        let direct = if shadow.is_giant_heap() { ring_bounds } else { None };
+        if let Some((rbase, rend)) = direct {
+            for &(a, to, n) in &copy.runs {
+                let ga = sstart + a;
+                let gb = ga + n;
+                let dst = memory.data + to as usize;
+                if gb <= rbase || ga >= rend {
+                    moves.push((from + a, dst, n));
+                } else {
+                    // Exact 3-way split around Region 3 `[rbase, rend)`:
+                    // bytes inside Region 3 are copied directly from Guest RAM!
+                    if ga < rbase {
+                        let part = rbase - ga;
+                        moves.push((from + a, dst, part));
+                    }
+                    let lo = ga.max(rbase);
+                    let hi = gb.min(rend);
+                    if lo < hi {
+                        moves.push((lo, dst + (lo - ga), hi - lo));
+                    }
+                    if gb > rend {
+                        let part = gb - rend;
+                        moves.push((from + (rend - sstart), dst + (rend - ga), part));
+                    }
+                }
+            }
+        } else {
+            moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        }
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
+        let ring_work = direct.map(|(rbase, rend)| (sstart, rbase, rend));
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
             let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
             if words > 0 {
-                work.push((from, ranges, to));
+                work.push((from, ranges, to, ring_work));
                 to += words * 8;
             }
         }
     }
     let one = |i: usize| {
-        let (from, ranges, to) = work[i];
+        let (from, ranges, to, ring_work) = work[i];
         let mut to = to as *mut [u32; 2];
         for &(a, b) in ranges.iter().filter(|r| short(r)) {
+            let src_base = match ring_work {
+                Some((sstart, rbase, rend)) if sstart + a >= rbase && sstart + b <= rend => sstart,
+                _ => from,
+            };
             for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
+                // SAFETY: inside the copy's mapping (or permanently mapped Region 3
+                // guest RAM) and inside the memory, which has room for every pair.
                 unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
+                    let word = ((src_base + offset) as *const u32).read_unaligned();
                     to.write([offset as u32, word]);
                     to = to.add(1);
                 }

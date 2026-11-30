@@ -2574,7 +2574,13 @@ pub(crate) fn flush_ring_dirty() {
         if runs.is_empty() {
             return;
         }
-        shadow.ensure_staging_committed();
+        let direct_upload = crate::host::send_own()
+            && shadow.card.is_some()
+            && !shadow.mapped
+            && !crate::host::upcheck::on();
+        if !direct_upload {
+            shadow.ensure_staging_committed();
+        }
         let sstart = shadow.start as usize;
         let slen = shadow.len as usize;
         for &(off, len) in runs.iter() {
@@ -2590,11 +2596,13 @@ pub(crate) fn flush_ring_dirty() {
             if n == 0 {
                 continue;
             }
-            // SAFETY: Region 3 (`[rbase, rbase + rsize)`) is permanently mapped
-            // committed RAM for the lifetime of the 185 MiB heap, and `dst_off + n <= slen`
-            // lies inside `shadow.data`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(guest_from as *const u8, shadow.data.add(dst_off), n);
+            if !direct_upload {
+                // SAFETY: Region 3 (`[rbase, rbase + rsize)`) is permanently mapped
+                // committed RAM for the lifetime of the 185 MiB heap, and `dst_off + n <= slen`
+                // lies inside `shadow.data`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(guest_from as *const u8, shadow.data.add(dst_off), n);
+                }
             }
             if shadow.card.is_some() {
                 shadow.card_changed(dst_off, dst_off + n);

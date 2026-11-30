@@ -566,13 +566,19 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // such range asked again at each of its 70 flushes (run 76: 2,300
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
+    let sorted_len = ahead.len();
     let mut written = Vec::new();
     for &(start, end) in ranges {
         if start >= end || published(start, end) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
+        let in_sorted = {
+            let idx = ahead[..sorted_len].partition_point(|&(a, _)| a <= first);
+            idx > 0 && ahead[idx - 1].1 >= last
+        };
+        if !in_sorted
+            && !ahead[sorted_len..].iter().any(|&(a, b)| a <= first && last <= b)
             && let Some(pages) = kernel_written(first, last)
         {
             written.extend(pages);

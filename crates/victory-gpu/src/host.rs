@@ -6330,20 +6330,30 @@ impl Host {
             batch.copy_spans(runs);
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
-            ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).filter_map(|s| {
-                let (mut a, b) = (s.1, s.2);
+            let ring_bounds = crate::lsd_xray::ring_range();
+            for s in spans.iter().filter(|s| s.0.asked_ahead()) {
+                let (a, b) = (s.1, s.2);
+                if a >= b {
+                    continue;
+                }
                 if s.0.is_giant_heap()
-                    && let Some((rbase, rend)) = crate::lsd_xray::ring_range()
+                    && let Some((rbase, rend)) = ring_bounds
                 {
                     if a >= rbase && b <= rend {
-                        return None;
+                        continue;
                     }
                     if a < rend && b > rbase {
-                        a = a.max(rend);
+                        if a < rbase {
+                            ranges.push((a, rbase));
+                        }
+                        if b > rend {
+                            ranges.push((rend, b));
+                        }
+                        continue;
                     }
                 }
-                (a < b).then_some((a, b))
-            }));
+                ranges.push((a, b));
+            }
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
             crate::watch::ask_once(&batch.ranges);
