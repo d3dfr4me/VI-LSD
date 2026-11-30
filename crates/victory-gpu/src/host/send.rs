@@ -119,8 +119,35 @@ unsafe impl Send for Memory {}
 static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
+/// Victory-LSD: `VICTORY_LSD_SEND_SPARE_MB` caps `SPARE` in System RAM so
+/// one-off cutscene/world-load bursts don't pin up to 768 MiB permanently.
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    if on_card() {
+        return 256 << 20;
+    }
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_LSD_SEND_SPARE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(768 << 20, |mb| mb << 20)
+    })
+}
+
+/// Drops all spare `send::Memory` buffers when host RAM is pressured and
+/// `VICTORY_LSD_SEND_SPARE_MB` is configured.
+pub(super) fn trim() {
+    if on_card() || std::env::var_os("VICTORY_LSD_SEND_SPARE_MB").is_none() {
+        return;
+    }
+    let freed = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *spare)
+    };
+    drop(freed);
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through

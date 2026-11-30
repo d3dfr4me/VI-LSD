@@ -496,6 +496,7 @@ fn sweep() {
     if crate::residency::pressured() {
         trim_spare_uploads();
         trim_spare_chunks();
+        send::trim();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();

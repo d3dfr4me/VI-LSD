@@ -5030,9 +5030,12 @@ impl Shadow {
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
     fn copy(&self, from: usize, to: usize) -> usize {
-        self.ensure_staging_committed();
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return 0;
+        }
+        self.ensure_staging_committed();
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         if self.card.is_some() && from < to && crate::host::upcheck::on() {
@@ -5115,6 +5118,7 @@ impl Shadow {
             "Victory-LSD: VirtualAlloc(MEM_COMMIT, {} bytes) failed on lazy staging buffer",
             card.size
         );
+        card.last_dirty_ms.store(lazy_now_ms(), Ordering::Relaxed);
         card.valloc_committed.store(true, Ordering::Release);
         LAZY_STAGING_RECOMMITS.fetch_add(1, Ordering::Relaxed);
         LAZY_STAGING_COMMITTED_BYTES.fetch_add(card.size, Ordering::Relaxed);
