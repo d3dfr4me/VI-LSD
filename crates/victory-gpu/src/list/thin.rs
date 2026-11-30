@@ -273,6 +273,12 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
+            if super::lazy_list_host() {
+                // SAFETY: `inner.back` is exclusively owned here before returning to `BACKS`.
+                if let Some(host) = unsafe { (*(inner.back as *mut List)).host.take() } {
+                    super::recycle_unused(host);
+                }
+            }
             held(&BACKS).push(inner.back);
         }
     }

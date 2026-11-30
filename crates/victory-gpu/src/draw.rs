@@ -774,6 +774,12 @@ pub(crate) struct BufferSweep {
     last_spans: usize,
 }
 
+impl BufferSweep {
+    pub(crate) fn lsd_sweep_slots(&self) -> impl Iterator<Item = (u32, &std::sync::Arc<crate::shadow::Shadow>)> {
+        self.ranges.dense.iter().map(|(slot, (s, _, _))| (*slot, s))
+    }
+}
+
 impl<T> HeapRanges<T> {
     fn clear(&mut self) {
         self.index.fill(u32::MAX);

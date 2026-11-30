@@ -1668,6 +1668,46 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> u64 
     n
 }
 
+/// Victory-LSD (`VICTORY_LSD_RAM_XRAY=1`): measures unique `LOOSE` sys-RAM
+/// windows pinned in `HostHeap::buffer_sweep`, plus how many bytes of those
+/// belong strictly to slots with `tabled_stamp != 0` (stale table-owned slots).
+#[cfg(windows)]
+pub(crate) fn lsd_sweep_loose_stats() -> (u64, u64, usize) {
+    let mut seen: std::collections::HashMap<usize, (u64, bool)> = std::collections::HashMap::new();
+    let mut slots = 0usize;
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heap, live while `SHADER_HEAPS` read lock is held.
+        let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+            continue;
+        };
+        let Ok(sweep) = host.buffer_sweep.try_lock() else {
+            continue;
+        };
+        for (slot, shadow) in sweep.lsd_sweep_slots() {
+            let Some(len) = shadow.lsd_loose_sys_len() else {
+                continue;
+            };
+            slots += 1;
+            let key = std::sync::Arc::as_ptr(shadow) as usize;
+            let is_tabled = host.tabled_stamp(slot) != 0;
+            let entry = seen.entry(key).or_insert((len, true));
+            if !is_tabled {
+                entry.1 = false;
+            }
+        }
+    }
+    let mut total = 0u64;
+    let mut tabled_only = 0u64;
+    for (len, all_tabled) in seen.values().copied() {
+        total += len;
+        if all_tabled {
+            tabled_only += len;
+        }
+    }
+    (total, tabled_only, slots)
+}
+
 /// Slot `index` of heap `at`, picked by index and put back to null by slot
 /// eviction, was read by a shader since (`crate::sampled`): queued again
 /// ([`HostHeap::texture_slot_sampled_again`]) if the heap is still there.

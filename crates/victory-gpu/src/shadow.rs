@@ -417,6 +417,8 @@ pub(crate) struct LsdRamBreakdown {
     pub(crate) loose_evictable: u64,
     pub(crate) loose_unsized: u64,
     pub(crate) loose_unmap_pin: u64,
+    pub(crate) loose_copied: u64,
+    pub(crate) loose_mapped: u64,
     pub(crate) before_vec: u64,
     pub(crate) valloc_before: u64,
     pub(crate) valloc_chgonly: u64,
@@ -474,9 +476,18 @@ pub(crate) fn lsd_ram_breakdown() -> LsdRamBreakdown {
                 if s.unsized_asks.load(Ordering::Relaxed) > 0 {
                     out.loose_unsized += s.len;
                 }
+                if let Ok(c) = s.copied.try_lock() {
+                    let pages = c.pages.iter().filter(|&&t| t != 0).count() as u64;
+                    out.loose_copied += (pages * PAGE as u64).min(s.len);
+                }
+                let mapped_bytes: u64 = crate::inplace::shown_runs(s.start as usize, s.len as usize)
+                    .iter()
+                    .map(|&(a, b)| (b - a) as u64)
+                    .sum();
+                out.loose_mapped += mapped_bytes.min(s.len);
                 if Arc::strong_count(s) > 1 {
                     out.loose_pin_arc += s.len;
-                    if crate::inplace::shown_runs(s.start as usize, s.len as usize).is_empty() {
+                    if mapped_bytes == 0 {
                         out.loose_unmap_pin += s.len;
                     }
                 } else if crate::host::references(&s.buffer) > 1 {
@@ -712,8 +723,16 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
+    static BAR_ROOM_PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let pct = *BAR_ROOM_PCT.get_or_init(|| {
+        std::env::var("VICTORY_LSD_BAR_ROOM_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(80)
+            .clamp(50, 96)
+    });
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * pct
     {
         return None;
     }
@@ -748,8 +767,16 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
     if !host.card_ready() {
         return None;
     }
+    static BAR_ROOM_PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let pct = *BAR_ROOM_PCT.get_or_init(|| {
+        std::env::var("VICTORY_LSD_BAR_ROOM_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(80)
+            .clamp(50, 96)
+    });
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * pct
     {
         return None;
     }
@@ -2797,8 +2824,16 @@ fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         return None;
     }
     let host = host()?;
+    static BAR_ROOM_PCT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let pct = *BAR_ROOM_PCT.get_or_init(|| {
+        std::env::var("VICTORY_LSD_BAR_ROOM_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(80)
+            .clamp(50, 96)
+    });
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && used + size > budget / 100 * pct
     {
         return None;
     }
@@ -5270,6 +5305,12 @@ impl Shadow {
     /// ([`cards`]).
     pub(crate) fn carded(&self) -> bool {
         self.card.is_some()
+    }
+
+    /// Victory-LSD: byte length if this is a `LOOSE` system-RAM window.
+    #[inline]
+    pub(crate) fn lsd_loose_sys_len(&self) -> Option<u64> {
+        (self.window && !self.mapped && self.card.is_none() && self.place.is_none()).then_some(self.len)
     }
 
     /// Whether this `Shadow` is the 174 MiB low-32-bit GPU heap buffer itself

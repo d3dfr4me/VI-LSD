@@ -316,6 +316,48 @@ const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 #[cfg(windows)]
 pub(crate) static TRIMMED_LISTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Victory-LSD (`VICTORY_LSD_RAM_XRAY=1`): current number of idle pooled `HostList`s.
+#[cfg(windows)]
+pub(crate) fn lsd_idle_list_count() -> usize {
+    IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len()
+}
+
+/// Victory-LSD (Hook #7A): detach `HostList` on submit without eagerly
+/// attaching a fresh allocator to idle/pooled `List`s (`thin::BACKS`), and cap
+/// `IDLE` at 64 lists (`VICTORY_LSD_LAZY_LIST_HOST=1`).
+#[cfg(windows)]
+pub(crate) fn lazy_list_host() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_LAZY_LIST_HOST").is_some_and(|v| v == "1"))
+}
+
+#[cfg(windows)]
+fn idle_most_count() -> usize {
+    if lazy_list_host() { 256 } else { IDLE_MOST.0 }
+}
+
+/// Returns an unsubmitted `HostList` (e.g. from an abandoned `thin::Recording`)
+/// back to `IDLE` if under cap, or drops it immediately.
+#[cfg(windows)]
+pub(crate) fn recycle_unused(host: crate::host::HostList) {
+    if !pools() {
+        return;
+    }
+    let cap = idle_most_count();
+    if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= cap {
+        host.give_prelude();
+        return;
+    }
+    host.reset();
+    let bytes = host.scratch_kept();
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    if idle.0.len() < cap && idle.1 + bytes <= IDLE_MOST.1 {
+        let now = crate::host::now_ms();
+        idle.0.push(Idle(host, bytes, now));
+        idle.1 += bytes;
+    }
+}
+
 /// After how many seconds an idle list nobody took is destroyed, with its
 /// command allocators: `VICTORY_LIST_POOL_IDLE_S=<seconds>`, or with
 /// `VICTORY_ALLOCATOR_TRIM=1` its time (`crate::host::allocator_trim`);
@@ -382,7 +424,8 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        let cap = idle_most_count();
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= cap {
             // Its submission has run: its prelude serves another list.
             host.give_prelude();
             continue;
@@ -392,7 +435,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < cap && idle.1 + bytes <= IDLE_MOST.1 {
             let now = crate::host::now_ms();
             idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
@@ -521,16 +564,20 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = (if lazy_list_host() {
+            list.host.take()
+        } else {
+            let Some(fresh) = fresh_list() else {
+                continue;
+            };
+            // A new host list is open; the title's next call on its list is a
+            // reset, which finds it so (or wants it closed).
+            fresh.leave_open();
+            list.host.replace(fresh)
+        }) else {
             continue;
         };
         // (Submitted again without a reset: it runs closed, empty.)
@@ -595,17 +642,21 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = (if lazy_list_host() {
+                (*list).host.take()
+            } else {
+                let Some(fresh) = fresh_list() else {
+                    continue;
+                };
+                // A new host list is open; the title's next call on its list is a
+                // reset, which finds it so (or wants it closed).
+                fresh.leave_open();
+                (*list).host.replace(fresh)
+            }) else {
                 continue;
             };
             // (Submitted again without a reset: it runs closed, empty.)
@@ -809,6 +860,12 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        if lazy_list_host() && list.host.is_none() {
+            if let Some(fresh) = fresh_list() {
+                fresh.leave_open();
+                list.host = Some(fresh);
+            }
+        }
     }
     #[cfg(windows)]
     with_state(this, |host, state| {

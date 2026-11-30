@@ -3305,7 +3305,7 @@ impl HostHeap {
     }
 
     /// What `tabled` holds for title slot `index`; 0: never a table's.
-    fn tabled_stamp(&self, index: u32) -> u32 {
+    pub(crate) fn tabled_stamp(&self, index: u32) -> u32 {
         self.tabled
             .get(index as usize)
             .map_or(0, |s| s.load(std::sync::atomic::Ordering::Relaxed))

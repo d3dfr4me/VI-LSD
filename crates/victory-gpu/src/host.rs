@@ -518,20 +518,31 @@ fn sweep() {
                 .is_ok()
         {
             let b = crate::shadow::lsd_ram_breakdown();
+            let (sweep_b, sweep_tab, _sweep_slots) = crate::descriptor::lsd_sweep_loose_stats();
             let tex_stg = crate::texture::live_staging_bytes();
+            let [pool_tex_mb, pool_stg_mb] = crate::pool::memory();
+            let alive_lists = ALIVE[0].load(Ordering::Relaxed);
+            let fresh_lists = LISTS[3].load(Ordering::Relaxed);
+            let preludes_alive = PRELUDES_ALIVE.load(Ordering::Relaxed);
+            let idle_lists = crate::list::lsd_idle_list_count();
             let alive_scratch = ALIVE[2].load(Ordering::Relaxed);
-            let lists_alive = LISTS[0].load(Ordering::Relaxed);
+            let alive_other_up = ALIVE[7].load(Ordering::Relaxed);
+            let up_sp = UPLOAD_SPARE[0].lock().unwrap_or_else(|e| e.into_inner()).bytes
+                + UPLOAD_SPARE[1].lock().unwrap_or_else(|e| e.into_inner()).bytes;
+            let send_sp = send::spare_bytes();
             let retired_cnt = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();
+            let [loc_b, loc_u, nloc_b, nloc_u] = host().and_then(|h| h.video_memory()).unwrap_or([0; 4]);
             let mib = |x: u64| x >> 20;
             tracing::info!(
                 target: "victory_gpu::host",
-                "[LSD-RAM-XRAY] buf_l0={}MB buf_vram={}MB | loose(cnt={} sys={}MB bar={}MB >=1M={}MB unsized={}MB asked={}MB | pin: arc={}MB unmap={}MB com={}MB recent={}MB evict={}MB) | scratch={}MB tex_stg={}MB | valloc_pin(before={}MB other={}MB max1={}MB) | lists={} retired={}",
-                mib(b.buf_l0_sysram), mib(b.buf_card_vram),
-                b.loose_cnt, mib(b.loose_sys), mib(b.loose_bar), mib(b.loose_4m), mib(b.loose_unsized), mib(b.loose_asked),
-                mib(b.loose_pin_arc), mib(b.loose_unmap_pin), mib(b.loose_pin_com), mib(b.loose_pin_recent), mib(b.loose_evictable),
-                mib(alive_scratch), mib(tex_stg),
-                mib(b.valloc_before), mib(b.valloc_other), mib(b.valloc_max1),
-                lists_alive, retired_cnt
+                "[LSD-RAM-XRAY] dxgi(loc={}/{}MB nloc={}/{}MB) | loose(cnt={} sys={}MB bar={}MB unsized={}MB copied={}MB | pin: arc={}MB sweep={}MB[tab={}MB]) | pool(tex={}MB stg={}MB live_stg={}MB) | up(scr={}MB oth={}MB sp={}MB snd={}MB) | lists(alive={} fresh={} idle={} prel={}) | valloc(bef={}MB oth={}MB) ret={}",
+                mib(loc_u), mib(loc_b), mib(nloc_u), mib(nloc_b),
+                b.loose_cnt, mib(b.loose_sys), mib(b.loose_bar), mib(b.loose_unsized), mib(b.loose_copied),
+                mib(b.loose_pin_arc), mib(sweep_b), mib(sweep_tab),
+                pool_tex_mb, pool_stg_mb, mib(tex_stg),
+                mib(alive_scratch), mib(alive_other_up), mib(up_sp), mib(send_sp),
+                alive_lists, fresh_lists, idle_lists, preludes_alive,
+                mib(b.valloc_before), mib(b.valloc_other), retired_cnt
             );
         }
     }
