@@ -6425,33 +6425,36 @@ impl Host {
             batch.copy_spans(runs);
             let Batch { spans, ranges, .. } = &mut batch;
             ranges.clear();
-            let ring_bounds = crate::lsd_xray::ring_range();
+            let (giant_buf, giant_len) = crate::lsd_xray::giant_direct_ranges();
+            let giant_direct = &giant_buf[..giant_len];
             for s in spans.iter().filter(|s| s.0.asked_ahead()) {
                 let (a, b) = (s.1, s.2);
                 if a >= b {
                     continue;
                 }
-                if s.0.is_giant_heap()
-                    && let Some((rbase, rend)) = ring_bounds
-                {
-                    if a >= rbase && b <= rend {
-                        continue;
-                    }
-                    if a < rend && b > rbase {
-                        if a < rbase {
-                            ranges.push((a, rbase));
-                        }
-                        if b > rend {
-                            ranges.push((rend, b));
-                        }
-                        continue;
-                    }
+                if crate::lsd_xray::gfx09_range_managed(a, b) {
+                    continue;
                 }
-                if s.0.is_giant_heap() {
-                    let Some((na, nb)) = crate::lsd_xray::fh_trim_range(a, b) else {
-                        continue;
-                    };
-                    ranges.push((na, nb));
+                if s.0.is_giant_heap() && !giant_direct.is_empty() {
+                    let mut at = a;
+                    for &(rb, re) in giant_direct {
+                        if re <= at {
+                            continue;
+                        }
+                        if rb >= b {
+                            break;
+                        }
+                        if at < rb {
+                            ranges.push((at, rb));
+                        }
+                        at = at.max(re);
+                        if at >= b {
+                            break;
+                        }
+                    }
+                    if at < b {
+                        ranges.push((at, b));
+                    }
                     continue;
                 }
                 ranges.push((a, b));

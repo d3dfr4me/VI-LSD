@@ -220,6 +220,8 @@ pub(crate) const GFX09_BASE: usize = 0x09_0000_0000;
 pub(crate) const GFX09_END: usize = 0x0a_0000_0000;
 const GFX09_PAGE_SHIFT: usize = 16; // 64 KiB
 const GFX09_PAGES: usize = (GFX09_END - GFX09_BASE) >> GFX09_PAGE_SHIFT; // 65,536 pages = 256 KiB
+const GFX09_4K_SHIFT: usize = 12; // 4 KiB
+const GFX09_4K_PAGES: usize = (GFX09_END - GFX09_BASE) >> GFX09_4K_SHIFT; // 1,048,576 pages = 4 MiB
 
 static GFX09_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x8000_0002);
 // 0: unlock_calls, 1: unmap_calls, 2: kernel_calls, 3: dirty_pages
@@ -252,6 +254,29 @@ fn gfx09_gens() -> &'static [std::sync::atomic::AtomicU32] {
         }
         v.into_boxed_slice()
     })
+}
+
+#[inline]
+fn gfx09_4k_gens() -> &'static [std::sync::atomic::AtomicU32] {
+    static TABLE: OnceLock<Box<[std::sync::atomic::AtomicU32]>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut v = Vec::with_capacity(GFX09_4K_PAGES);
+        for _ in 0..GFX09_4K_PAGES {
+            v.push(std::sync::atomic::AtomicU32::new(0));
+        }
+        v.into_boxed_slice()
+    })
+}
+
+#[inline]
+pub(crate) fn gfx09_4k_gen(abs_4k_page: usize) -> u32 {
+    let base_page = GFX09_BASE >> GFX09_4K_SHIFT;
+    let idx = abs_4k_page.wrapping_sub(base_page);
+    if idx < GFX09_4K_PAGES {
+        gfx09_4k_gens()[idx].load(Ordering::Acquire)
+    } else {
+        0
+    }
 }
 
 #[inline]
@@ -333,6 +358,12 @@ pub(crate) fn gfx09_mark_dirty(at: usize, len: usize, src: usize) {
         GFX09_EPOCH.store(epoch, Ordering::Release);
     }
     let gens = gfx09_gens();
+    let gens4k = gfx09_4k_gens();
+    let first_4k = (a - GFX09_BASE) >> GFX09_4K_SHIFT;
+    let last_4k = (b - 1 - GFX09_BASE) >> GFX09_4K_SHIFT;
+    for sp in first_4k..=last_4k {
+        gens4k[sp].store(epoch, Ordering::Release);
+    }
     let first = (a - GFX09_BASE) >> GFX09_PAGE_SHIFT;
     let last = (b - 1 - GFX09_BASE) >> GFX09_PAGE_SHIFT;
     let mut marked = 0u64;

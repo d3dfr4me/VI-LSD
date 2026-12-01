@@ -5080,13 +5080,13 @@ impl Shadow {
                 }
             }
         }
-        let direct_gen: Option<fn(usize) -> u32> =
+        let (direct_gen, is_gfx09_direct): (Option<fn(usize) -> u32>, bool) =
             if crate::lsd_xray::stream05_on() && crate::lsd_xray::is_stream05(self.start) {
-                Some(crate::lsd_xray::s05_page_gen)
+                (Some(crate::lsd_xray::s05_page_gen), false)
             } else if crate::lsd_xray::gfx09_range_managed(from, to) {
-                Some(crate::lsd_xray::gfx09_page_gen)
+                (Some(crate::lsd_xray::gfx09_page_gen), true)
             } else {
-                None
+                (None, false)
             };
         // Victory-LSD: on never-GPU-written shadows (static level geometry in
         // 0x05..0x08, read-only VB/IB/CBs in 0x09..), nothing on the card is
@@ -5112,22 +5112,65 @@ impl Shadow {
             let last = (to - 1) / PAGE;
             let mut runs: Vec<(usize, usize, bool)> = Vec::new();
             let mut run_start: Option<usize> = None;
+            let mut run_end: usize = 0;
+            let push_span = |runs: &mut Vec<(usize, usize, bool)>, rs: &mut Option<usize>, re: &mut usize, lo: usize, hi: usize| {
+                if lo >= hi {
+                    return;
+                }
+                if let Some(s) = *rs {
+                    if lo == *re {
+                        *re = hi;
+                    } else {
+                        runs.push((s, *re, false));
+                        *rs = Some(lo);
+                        *re = hi;
+                    }
+                } else {
+                    *rs = Some(lo);
+                    *re = hi;
+                }
+            };
             {
                 let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 for p in from / PAGE..=last {
                     let g = page_gen(p) as u64;
                     let at = &mut copied.pages[p - base];
-                    if *at != g {
+                    let old = *at;
+                    if old != g {
                         if (p * PAGE).max(start) >= from && ((p + 1) * PAGE).min(end) <= to {
                             *at = g;
                         }
-                        run_start.get_or_insert(p);
-                    } else if let Some(first) = run_start.take() {
-                        runs.push(((first * PAGE).max(from), (p * PAGE).min(to), false));
+                        if is_gfx09_direct && old != 0 {
+                            // 4 KiB sub-page dirty filtering for `gfx09` `Unmap`:
+                            // only copy 4 KiB sub-pages actually unmapped since `old`.
+                            let old32 = old as u32;
+                            let sp_first = ((p * PAGE).max(from)) >> 12;
+                            let sp_last = (((p + 1) * PAGE).min(to) - 1) >> 12;
+                            for sp in sp_first..=sp_last {
+                                let sg = crate::lsd_xray::gfx09_4k_gen(sp);
+                                if (sg.wrapping_sub(old32) as i32) > 0 {
+                                    push_span(
+                                        &mut runs,
+                                        &mut run_start,
+                                        &mut run_end,
+                                        (sp << 12).max(from),
+                                        ((sp + 1) << 12).min(to),
+                                    );
+                                }
+                            }
+                        } else {
+                            push_span(
+                                &mut runs,
+                                &mut run_start,
+                                &mut run_end,
+                                (p * PAGE).max(from),
+                                ((p + 1) * PAGE).min(to),
+                            );
+                        }
                     }
                 }
-                if let Some(first) = run_start {
-                    runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), false));
+                if let Some(s) = run_start {
+                    runs.push((s, run_end, false));
                 }
             }
             let bytes = if runs.is_empty() { 0 } else { self.take_all(runs) };
