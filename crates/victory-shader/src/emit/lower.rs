@@ -330,6 +330,12 @@ struct Lower<'a> {
     console_lanes: bool,
     /// Mesh: the thread index in the group (made in the entry block).
     flat: Option<V>,
+    /// Mesh: dynamic `setMeshOutputCounts` plan `(pred_block, v_val, p_val)`
+    /// recovered from `s_sendmsg(MSG_GS_ALLOC_REQ)` (`VICTORY_LSD_DYN_MESH=1`).
+    mesh_dyn: Option<(usize, Value, Value)>,
+    /// Mesh: clamped `(num_vertices, num_primitives)` DXIL values once emitted
+    /// by `emit_dyn_mesh_counts` at the end of `pred_block`.
+    mesh_counts: Option<(V, V)>,
     /// Mesh: IR blocks whose `s_barrier` is left out.
     no_barrier: HashSet<usize>,
     /// IR blocks whose `s_barrier` not every lane is sure to reach (a lane
@@ -1470,6 +1476,149 @@ pub fn host_settings() -> [u32; 4] {
     [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
 }
 
+/// Whether mesh shaders lower `s_sendmsg(MSG_GS_ALLOC_REQ)` to dynamic
+/// `dx.op.setMeshOutputCounts(v, p)` instead of hardcoding `(max_v, max_p)`
+/// (`VICTORY_LSD_DYN_MESH=1`).
+pub fn dyn_mesh_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_DYN_MESH").is_some_and(|v| v != "0"))
+}
+
+/// Recover `(pred_block, v_val, p_val)` for a mesh shader's
+/// `s_sendmsg(MSG_GS_ALLOC_REQ)` when `pred_block` dominates all exports,
+/// is not inside any loop, and defines/dominates both vertex and primitive
+/// count SSA values.
+fn find_dyn_mesh_counts(
+    p: &Program,
+    order: &[usize],
+    index: &[usize],
+    idom: &[usize],
+) -> Option<(usize, Value, Value)> {
+    let dominates = |a: usize, mut b: usize| -> bool {
+        loop {
+            if b == a {
+                return true;
+            }
+            if idom[b] == b || idom[b] == usize::MAX {
+                return false;
+            }
+            b = idom[b];
+        }
+    };
+    let mut found: Option<(usize, usize)> = None;
+    for &b in order {
+        for (ii, i) in p.blocks[b].insts.iter().enumerate() {
+            if i.name() == "s_sendmsg"
+                && matches!(i.fields, Fields::Sopp { imm } if imm & 0xF == GS_ALLOC_REQ)
+            {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some((b, ii));
+            }
+        }
+    }
+    let (alloc_b, alloc_i) = found?;
+    if p.blocks[alloc_b].preds.len() != 1 {
+        return None;
+    }
+    let pred_b = p.blocks[alloc_b].preds[0];
+    if pred_b == alloc_b || index[pred_b] == usize::MAX {
+        return None;
+    }
+    // Verify `pred_b` is not in any cycle (loop).
+    let mut stack = Vec::new();
+    let mut seen = vec![false; p.blocks.len()];
+    let push_succs = |b: usize, st: &mut Vec<usize>| match p.blocks[b].exit {
+        crate::ir::Exit::Jump(t) => st.push(t),
+        crate::ir::Exit::Branch { taken, not_taken } => {
+            st.push(taken);
+            st.push(not_taken);
+        }
+        _ => {}
+    };
+    push_succs(pred_b, &mut stack);
+    while let Some(u) = stack.pop() {
+        if u == pred_b {
+            return None;
+        }
+        if !seen[u] {
+            seen[u] = true;
+            push_succs(u, &mut stack);
+        }
+    }
+    // Verify `pred_b` dominates every block that contains an export.
+    let mut has_exp = false;
+    for &b in order {
+        if p.blocks[b].insts.iter().any(|i| matches!(i.fields, Fields::Exp { .. })) {
+            has_exp = true;
+            if !dominates(pred_b, b) {
+                return None;
+            }
+        }
+    }
+    if !has_exp {
+        return None;
+    }
+    // Trace `m0 = v | (p << 12)` backwards inside `alloc_b`.
+    let m0_val = p.blocks[alloc_b].insts[alloc_i].read(Reg::S(crate::ir::M0))?;
+    let find_def_in_alloc = |val: Value| -> Option<&crate::ir::Inst> {
+        p.blocks[alloc_b]
+            .insts[..alloc_i]
+            .iter()
+            .rev()
+            .find(|ins| ins.writes.iter().any(|&(_, dv)| dv == val))
+    };
+    let mov_inst = find_def_in_alloc(m0_val)?;
+    if mov_inst.name() != "s_mov_b32" || mov_inst.reads.len() != 1 {
+        return None;
+    }
+    let packed_val = mov_inst.reads[0].1;
+    let or_inst = find_def_in_alloc(packed_val)?;
+    if or_inst.name() != "s_or_b32" || or_inst.reads.len() != 2 {
+        return None;
+    }
+    let (u0, u1) = (or_inst.reads[0].1, or_inst.reads[1].1);
+    let extract_lshl12 = |val: Value| -> Option<Value> {
+        let ins = find_def_in_alloc(val)?;
+        if ins.name() == "s_lshl_b32"
+            && ins.reads.len() == 1
+            && matches!(ins.fields, Fields::Sop { ref src, .. } if matches!(src[1], Operand::Const(140)))
+        {
+            Some(ins.reads[0].1)
+        } else {
+            None
+        }
+    };
+    let (v_val, p_val) = if let Some(pv) = extract_lshl12(u0) {
+        (u1, pv)
+    } else if let Some(pv) = extract_lshl12(u1) {
+        (u0, pv)
+    } else {
+        return None;
+    };
+    // Verify both `v_val` and `p_val` are defined in blocks that dominate `pred_b`.
+    let def_block = |val: Value| -> Option<usize> {
+        for &b in order {
+            if p.blocks[b].phis.iter().any(|phi| phi.value == val)
+                || p.blocks[b]
+                    .insts
+                    .iter()
+                    .any(|ins| ins.writes.iter().any(|&(_, dv)| dv == val))
+            {
+                return Some(b);
+            }
+        }
+        None
+    };
+    let vb = def_block(v_val)?;
+    let pb = def_block(p_val)?;
+    if !dominates(vb, pred_b) || !dominates(pb, pred_b) {
+        return None;
+    }
+    Some((pred_b, v_val, p_val))
+}
+
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator that the host's shaders run on AMD RDNA hardware
@@ -1970,6 +2119,7 @@ impl<'a> Lower<'a> {
             HashSet::new()
         };
         let mut no_barrier = HashSet::new();
+        let mut mesh_dyn = None;
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
@@ -2013,6 +2163,9 @@ impl<'a> Lower<'a> {
                 if ms.lds_bytes == 0 || dominated {
                     no_barrier.insert(b);
                 }
+            }
+            if dyn_mesh_on() {
+                mesh_dyn = find_dyn_mesh_counts(p, &order, &index, &idom);
             }
         }
         Lower {
@@ -2113,6 +2266,8 @@ impl<'a> Lower<'a> {
             pair_waves,
             pair_base: None,
             flat: None,
+            mesh_dyn,
+            mesh_counts: None,
             no_barrier,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -2852,6 +3007,12 @@ impl<'a> Lower<'a> {
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
+            }
+            if let Some((pred_b, v_val, p_val)) = self.mesh_dyn
+                && b == pred_b
+            {
+                self.emit_dyn_mesh_counts(v_val, p_val)
+                    .map_err(|w| unsupported(0, w))?;
             }
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
@@ -5292,6 +5453,12 @@ impl<'a> Lower<'a> {
             }
             self.s.mesh = Some(mesh);
         }
+        if self.mesh_dyn.is_some() {
+            // Dynamic `setMeshOutputCounts(v, p)` + cull-init will be emitted at
+            // the end of `pred_block` right before `s_sendmsg(MSG_GS_ALLOC_REQ)`.
+            let _ = self.mesh_thread();
+            return Ok(());
+        }
         let e = self.s.entry;
         let void = self.s.t.void;
         let (v, p) = (
@@ -5317,6 +5484,53 @@ impl<'a> Lower<'a> {
             };
             let guard = ((pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
+            let at = self.begin_guarded(guard);
+            self.s.op(
+                self.cur,
+                "emitIndices",
+                Attr::NoUnwind,
+                void,
+                169,
+                &[index, z, z, z],
+            );
+            self.end_guarded(at, &[]);
+        }
+        Ok(())
+    }
+
+    /// Mesh (`VICTORY_LSD_DYN_MESH=1`): emit dynamic `setMeshOutputCounts(v, p)`
+    /// clamped to `[0, max_vertices]` / `[0, max_primitives]` at the end of the
+    /// uniform dominating predecessor of `s_sendmsg(MSG_GS_ALLOC_REQ)`, followed
+    /// by primitive cull-init guarded by `index < p`.
+    fn emit_dyn_mesh_counts(&mut self, v_val: Value, p_val: Value) -> Result<(), Why> {
+        let Some(mesh) = self.s.mesh else {
+            return Ok(());
+        };
+        let threads = self.s.threads.expect("mesh")[0];
+        let v_raw = self.i32_of(v_val)?;
+        let p_raw = self.i32_of(p_val)?;
+        let max_v = self.s.m.i32(mesh.max_vertices);
+        let max_p = self.s.m.i32(mesh.max_primitives);
+        let c = self.cur;
+        let v_ok = self.s.m.cmp(c, pred::IULE, v_raw, max_v);
+        let v = self.s.m.select(c, v_ok, v_raw, max_v);
+        let p_ok = self.s.m.cmp(c, pred::IULE, p_raw, max_p);
+        let p = self.s.m.select(c, p_ok, p_raw, max_p);
+        let void = self.s.t.void;
+        self.s
+            .op(c, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        self.mesh_counts = Some((v, p));
+        let flat = self.mesh_thread();
+        let z = self.s.m.i32(0);
+        let passes = mesh.max_primitives.div_ceil(threads.max(1));
+        for pass in 0..passes {
+            let index = if pass == 0 {
+                flat
+            } else {
+                let past = self.s.m.i32(pass * threads);
+                self.s.m.bin(self.cur, Bin::Add, flat, past)
+            };
+            let guard = Some(self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
             self.s.op(
                 self.cur,
@@ -13332,7 +13546,13 @@ impl<'a> Lower<'a> {
         let v = e.values[0].ok_or("a primitive export without its indices")?;
         let x = self.i32_of(v)?;
         let flat = self.mesh_thread();
-        let guard = if let Some(mesh) = self.s.mesh {
+        let guard = if let Some((_, dyn_p)) = self.mesh_counts {
+            let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, dyn_p);
+            match guard {
+                Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                None => Some(in_bounds),
+            }
+        } else if let Some(mesh) = self.s.mesh {
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
             if threads > mesh.max_primitives {
                 let p = self.s.m.i32(mesh.max_primitives);
@@ -13358,12 +13578,16 @@ impl<'a> Lower<'a> {
             m.max_vertices
                 .min(self.s.threads.map_or(u32::MAX, |t| t[0]))
         });
+        let dyn_v = self.mesh_counts.map(|(v, _)| v);
         let mut indices = [z; 3];
         for (k, slot) in indices.iter_mut().enumerate() {
             let (shift, mask) = (self.s.m.i32(10 * k as u32), self.s.m.i32(0x1FF));
             let i = self.s.m.bin(c, Bin::LShr, x, shift);
             let i = self.s.m.bin(c, Bin::And, i, mask);
-            if let Some(n) = written {
+            if let Some(dv) = dyn_v {
+                let past = self.s.m.cmp(c, pred::IUGE, i, dv);
+                culled = self.s.m.bin(c, Bin::Or, culled, past);
+            } else if let Some(n) = written {
                 let n = self.s.m.i32(n);
                 let past = self.s.m.cmp(c, pred::IUGE, i, n);
                 culled = self.s.m.bin(c, Bin::Or, culled, past);

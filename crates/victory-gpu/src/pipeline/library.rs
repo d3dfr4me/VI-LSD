@@ -882,10 +882,32 @@ pub(crate) fn wanted_early(key: &str) -> bool {
 
 /// A draw or dispatch requested the title pipeline with `key`.
 pub(crate) fn note_used(key: &str) {
-    let mut used = used();
-    let set = used.get_or_insert_with(HashSet::new);
-    if set.len() < EARLY_MAX && set.insert(key.to_owned()) {
+    static FLUSH_COUNT: AtomicU64 = AtomicU64::new(0);
+    static LAST_FLUSH_MS: AtomicU64 = AtomicU64::new(0);
+    let snapshot = {
+        let mut used = used();
+        let set = used.get_or_insert_with(HashSet::new);
+        if set.len() >= EARLY_MAX || !set.insert(key.to_owned()) {
+            return;
+        }
         USED_CHANGED.store(true, Ordering::Relaxed);
+        let n = FLUSH_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        let now = crate::host::now_ms();
+        let prev = LAST_FLUSH_MS.load(Ordering::Relaxed);
+        if (n % 64 == 0 || now.saturating_sub(prev) >= 15_000)
+            && LAST_FLUSH_MS
+                .compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            Some(set.iter().cloned().collect::<Vec<String>>())
+        } else {
+            None
+        }
+    };
+    if let Some(list) = snapshot
+        && let Some(dir) = DIR.get()
+    {
+        let _ = write_atomically(&dir.join(EARLY_FILE), list.join("\n").as_bytes());
     }
 }
 

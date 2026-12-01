@@ -113,6 +113,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::sampled_marks_on() {
             bytes.extend_from_slice(b"VICTORY_SAMPLED_MARKS=1\0");
         }
+        if victory_shader::emit::dyn_mesh_on() {
+            bytes.extend_from_slice(b"VICTORY_LSD_DYN_MESH=1\0");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
