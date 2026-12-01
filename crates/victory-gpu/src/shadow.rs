@@ -2787,50 +2787,97 @@ pub(crate) fn flush_ring_dirty() {
     thread_local! {
         static RUNS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    let upload_runs = |base_va: usize, runs: &[(usize, usize)]| {
+    let upload_runs = |base_va: usize, runs: &[(usize, usize)], is_ring3: bool| {
         if runs.is_empty() {
             return;
         }
+        // `send::take()` only reads Guest RAM directly for `ring_bounds` (Region 3)
+        // or when `shadow.direct_upload_eligible()` is true; otherwise it reads from
+        // `shadow.data` (`Card::valloc_base`), so non-Region-3 `grcFrameHeap` runs
+        // MUST copy into `shadow.data` whenever `!shadow.direct_upload_eligible()`.
         let direct_upload = crate::host::send_own()
             && shadow.card.is_some()
             && !shadow.mapped
-            && !crate::host::upcheck::on();
+            && !crate::host::upcheck::on()
+            && (is_ring3 || shadow.direct_upload_eligible());
         if !direct_upload {
             shadow.ensure_staging_committed();
         }
         let sstart = shadow.start as usize;
         let slen = shadow.len as usize;
-        for &(off, len) in runs.iter() {
-            let guest_from = base_va + off;
-            if guest_from < sstart {
-                continue;
+        // For non-Region-3 (`grcFrameHeap`) runs, never overwrite ranges that GPU
+        // shaders are currently writing (`shadow.pending`).
+        let mut busy: Vec<(usize, usize)> = if !is_ring3 && shadow.has_pending.load(Ordering::Acquire) {
+            let mut b: Vec<(usize, usize)> = shadow
+                .pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .copied()
+                .collect();
+            b.sort_unstable();
+            b
+        } else {
+            Vec::new()
+        };
+        let emit_sub = |ga: usize, gb: usize| {
+            if ga < sstart || gb <= ga {
+                return;
             }
-            let dst_off = guest_from - sstart;
+            let dst_off = ga - sstart;
             if dst_off >= slen {
-                continue;
+                return;
             }
-            let n = len.min(slen - dst_off);
+            let n = (gb - ga).min(slen - dst_off);
             if n == 0 {
-                continue;
+                return;
             }
             if !direct_upload {
                 // SAFETY: Region 3 and `grcFrameHeap` rings are permanently mapped
                 // committed RAM inside the 178 MiB heap, and `dst_off + n <= slen`.
                 unsafe {
-                    std::ptr::copy_nonoverlapping(guest_from as *const u8, shadow.data.add(dst_off), n);
+                    std::ptr::copy_nonoverlapping(ga as *const u8, shadow.data.add(dst_off), n);
                 }
             }
             if shadow.card.is_some() {
                 shadow.card_changed(dst_off, dst_off + n);
             }
+        };
+        for &(off, len) in runs.iter() {
+            let guest_from = base_va + off;
+            let guest_to = guest_from + len;
+            if busy.is_empty() {
+                emit_sub(guest_from, guest_to);
+            } else {
+                let mut at = guest_from;
+                for &(pa, pe) in &busy {
+                    if pe <= at {
+                        continue;
+                    }
+                    if pa >= guest_to {
+                        break;
+                    }
+                    if pa > at {
+                        emit_sub(at, pa);
+                    }
+                    at = at.max(pe);
+                    if at >= guest_to {
+                        break;
+                    }
+                }
+                if at < guest_to {
+                    emit_sub(at, guest_to);
+                }
+            }
         }
+        busy.clear();
     };
     RUNS.with_borrow_mut(|runs| {
         if let Some(rbase) = crate::lsd_xray::drain_ring_dirty(runs) {
-            upload_runs(rbase, runs);
+            upload_runs(rbase, runs, true);
         }
         if let Some(anchor) = crate::lsd_xray::drain_fh_dirty(runs) {
-            upload_runs(anchor, runs);
+            upload_runs(anchor, runs, false);
         }
     });
 }

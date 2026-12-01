@@ -1662,12 +1662,14 @@ pub(crate) fn drain_ring_dirty(out: &mut Vec<(usize, usize)>) -> Option<usize> {
 }
 
 // ---------------------------------------------------------------------------
-// Hook #1C: Direct RAGE `grcFrameHeap::Allocate` Hook (`VICTORY_LSD_FRAME_HEAP=1`)
+// Hook #1C: Direct RAGE `grcFrameHeap` + `sysMemFlushCache` Pipeline (`VICTORY_LSD_FRAME_HEAP=1`)
 // ---------------------------------------------------------------------------
-// Covers all per-frame double-ended ring heaps inside the 178 MiB 32-bit GPU
-// heap (`GAME+0x31e30`, e.g. `0x35a3d6c`, `0x793f3`, `0x4e336b1` skinning/draw
-// buffers) using the exact same 8 KiB L1-resident 4 KiB dirty bitmap + TLS
-// publish on `Close()` + single-pass drain on `ExecuteCommandLists`.
+// Uses `rage::grcFrameHeap::Flip` (`GAME+0x26784b0`) once on first flip to discover
+// the ring slots for `h1` (2x18M), `h2` (3x2.5M), and `h3` (3x10M) (8 slots = 73.5 MiB),
+// and hooks `rage::sysMemFlushCache(addr, len)` (`GAME+0x4e4b670`) — RAGE's exact Xbox
+// `clwb` cache-writeback barrier — to mark only CPU-written slices dirty in `FH_DIRTY`.
+// Never blindly overwrites GPU-written buffers on `Flip`/`Allocate`, and `flush_ring_dirty`
+// splits around `shadow.pending` (zero popping, 1x upload bandwidth, zero per-alloc hook).
 
 pub fn frame_heap_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1675,14 +1677,32 @@ pub fn frame_heap_on() -> bool {
 }
 
 static FH_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
-static ORIG_FH_ALLOC: AtomicU64 = AtomicU64::new(0);
-static FH_BASES_GLOBAL: AtomicU64 = AtomicU64::new(0);
-static FH_CURSORS_GLOBAL: AtomicU64 = AtomicU64::new(0);
+static ORIG_FH_FLIP: AtomicU64 = AtomicU64::new(0);
+static FH_TABLE_GLOBAL: AtomicU64 = AtomicU64::new(0);
+static FH_SIZES_GLOBAL: AtomicU64 = AtomicU64::new(0);
+static FH_COUNTS_GLOBAL: AtomicU64 = AtomicU64::new(0);
 static FH_ANCHOR: AtomicU64 = AtomicU64::new(0);
+static FH_REGIONS_INIT: AtomicBool = AtomicBool::new(false);
 static FH_HAS_DIRTY: AtomicBool = AtomicBool::new(false);
 
 const FH_MAX_HEAPS: usize = 6;
-static FH_REGIONS: [(AtomicU64, AtomicU64); FH_MAX_HEAPS] = [
+const FH_MAX_RINGS: usize = 3;
+const FH_MAX_REGIONS: usize = FH_MAX_HEAPS * FH_MAX_RINGS;
+// Sub-heaps explicitly flushed via `rage::sysMemFlushCache` (`h1`, `h2`, `h3` = 73.5 MiB).
+const FH_ENABLED_MASK: u32 = (1 << 1) | (1 << 2) | (1 << 3);
+static FH_REGIONS: [(AtomicU64, AtomicU64); FH_MAX_REGIONS] = [
+    (AtomicU64::new(0), AtomicU64::new(0)),
+    (AtomicU64::new(0), AtomicU64::new(0)),
+    (AtomicU64::new(0), AtomicU64::new(0)),
+    (AtomicU64::new(0), AtomicU64::new(0)),
+    (AtomicU64::new(0), AtomicU64::new(0)),
+    (AtomicU64::new(0), AtomicU64::new(0)),
+    (AtomicU64::new(0), AtomicU64::new(0)),
+    (AtomicU64::new(0), AtomicU64::new(0)),
+    (AtomicU64::new(0), AtomicU64::new(0)),
+    (AtomicU64::new(0), AtomicU64::new(0)),
+    (AtomicU64::new(0), AtomicU64::new(0)),
+    (AtomicU64::new(0), AtomicU64::new(0)),
     (AtomicU64::new(0), AtomicU64::new(0)),
     (AtomicU64::new(0), AtomicU64::new(0)),
     (AtomicU64::new(0), AtomicU64::new(0)),
@@ -1694,15 +1714,10 @@ static FH_REGIONS: [(AtomicU64, AtomicU64); FH_MAX_HEAPS] = [
 // 1024 * 64 * 4096 = 256 MiB coverage (8 KiB total, L1-resident).
 const FH_WORDS: usize = 1024;
 static FH_DIRTY: [AtomicU64; FH_WORDS] = [const { AtomicU64::new(0) }; FH_WORDS];
-// Separate bitmap for non-recording worker threads (e.g. skinning job threads)
-// whose writes may still be in flight during a concurrent ExecuteCommandLists.
-// `drain_fh_dirty` carries these bits for 2 additional submissions so completed
-// writes are always re-uploaded before the draw submission reads them.
-static FH_DIRTY_DIRECT: [AtomicU64; FH_WORDS] = [const { AtomicU64::new(0) }; FH_WORDS];
-static FH_HAS_LAG: AtomicBool = AtomicBool::new(false);
 
-// 0: allocs, 1: alloc_bytes, 2: flushes, 3: flushed_bytes, 4: skipped_refreshes
-static FH_STATS: [AtomicU64; 5] = [
+// 0: flips, 1: published_bytes, 2: flushes, 3: flushed_bytes, 4: skipped_refreshes, 5: sys_flush_cache_hits
+static FH_STATS: [AtomicU64; 6] = [
+    AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
     AtomicU64::new(0),
@@ -1710,160 +1725,170 @@ static FH_STATS: [AtomicU64; 5] = [
     AtomicU64::new(0),
 ];
 
-thread_local! {
-    static TLS_FH_DIRTY: std::cell::RefCell<TlsRingDirty> = const { std::cell::RefCell::new(TlsRingDirty::new()) };
-}
-
 #[inline(always)]
-fn fh_mark_direct_dirty(lo_page: usize, hi_page: usize, lo_w: usize, hi_w: usize) {
+fn fh_mark_dirty_range(anchor: usize, addr: usize, len: usize) {
+    if len == 0 || addr < anchor {
+        return;
+    }
+    let max_span = FH_WORDS * 64 * 4096;
+    let off = addr - anchor;
+    if off >= max_span {
+        return;
+    }
+    let end = (off + len).min(max_span);
+    let lo_page = off >> 12;
+    let hi_page = (end - 1) >> 12;
+    let lo_w = lo_page >> 6;
+    let hi_w = (hi_page >> 6).min(FH_WORDS - 1);
     if lo_w == hi_w {
         let count = (hi_page - lo_page) + 1;
         let mask = if count >= 64 { u64::MAX } else { ((1u64 << count) - 1) << (lo_page & 63) };
-        FH_DIRTY_DIRECT[lo_w].fetch_or(mask, Ordering::Release);
+        FH_DIRTY[lo_w].fetch_or(mask, Ordering::Release);
     } else {
         let lo_mask = u64::MAX << (lo_page & 63);
-        FH_DIRTY_DIRECT[lo_w].fetch_or(lo_mask, Ordering::Release);
+        FH_DIRTY[lo_w].fetch_or(lo_mask, Ordering::Release);
         for w in (lo_w + 1)..hi_w {
-            FH_DIRTY_DIRECT[w].store(u64::MAX, Ordering::Release);
+            FH_DIRTY[w].store(u64::MAX, Ordering::Release);
         }
         let hi_bits = (hi_page & 63) + 1;
         let hi_mask = if hi_bits >= 64 { u64::MAX } else { (1u64 << hi_bits) - 1 };
-        FH_DIRTY_DIRECT[hi_w].fetch_or(hi_mask, Ordering::Release);
+        FH_DIRTY[hi_w].fetch_or(hi_mask, Ordering::Release);
     }
     FH_HAS_DIRTY.store(true, Ordering::Release);
+    FH_STATS[1].fetch_add(len as u64, Ordering::Relaxed);
 }
 
-#[inline]
-fn fh_ensure_region(heap_idx: u32, ptr: usize, init_high: u64) -> usize {
-    let idx = heap_idx as usize;
-    if idx < FH_MAX_HEAPS && FH_REGIONS[idx].1.load(Ordering::Acquire) == 0 {
-        let bp = FH_BASES_GLOBAL.load(Ordering::Relaxed) as *const u64;
-        if !bp.is_null() && init_high > 0 {
-            // SAFETY: valid guest .bss array inside mapped PE image.
-            let b = unsafe { std::ptr::read_volatile(bp.add(idx)) };
-            let s = init_high;
-            if b != 0 && s != 0 && b < 0x1_0000_0000 && (ptr as u64) >= b && (ptr as u64) < b + s {
-                let anchor_cand = b & !0x00ff_ffff; // 16 MiB aligned anchor below first heap
-                let _ = FH_ANCHOR.compare_exchange(0, anchor_cand, Ordering::AcqRel, Ordering::Acquire);
-                let anchor = FH_ANCHOR.load(Ordering::Acquire);
-                if b >= anchor && (b + s) - anchor <= (FH_WORDS * 64 * 4096) as u64 {
-                    FH_REGIONS[idx].0.store(b, Ordering::Release);
-                    FH_REGIONS[idx].1.store(b + s, Ordering::Release);
-                    tracing::info!(
-                        target: "victory_gpu::host",
-                        "[LSD-FRAME-HEAP] detected heap_idx={idx}: base={b:#010x} size={:.1} MiB ({s:#x}) anchor={anchor:#010x}",
-                        s as f64 / (1024.0 * 1024.0)
-                    );
+#[cold]
+fn fh_init_regions() {
+    let table = FH_TABLE_GLOBAL.load(Ordering::Relaxed) as *const u64;
+    let sizes = FH_SIZES_GLOBAL.load(Ordering::Relaxed) as *const u32;
+    let counts = FH_COUNTS_GLOBAL.load(Ordering::Relaxed) as *const u32;
+    if table.is_null() || sizes.is_null() || counts.is_null() {
+        return;
+    }
+    let mut min_base = u64::MAX;
+    let mut found: [(u64, u64, u8); FH_MAX_REGIONS] = [(0, 0, 0xff); FH_MAX_REGIONS];
+    let mut n_reg = 0usize;
+    let mut desc = String::new();
+    let mut slots_desc = String::new();
+    unsafe {
+        for i in 0..FH_MAX_HEAPS {
+            let sz = std::ptr::read_volatile(sizes.add(i)) as u64;
+            let cnt = (std::ptr::read_volatile(counts.add(i)) as usize).min(FH_MAX_RINGS);
+            if sz == 0 || cnt == 0 {
+                continue;
+            }
+            if !desc.is_empty() {
+                desc.push_str(", ");
+            }
+            desc.push_str(&format!("h{i}:{cnt}x{:.1}M", sz as f64 / (1024.0 * 1024.0)));
+            for k in 0..cnt {
+                let b = std::ptr::read_volatile(table.add(i * FH_MAX_RINGS + k));
+                if !slots_desc.is_empty() {
+                    slots_desc.push(' ');
+                }
+                slots_desc.push_str(&format!("h{i}[{k}]={b:#x}"));
+                if b != 0 && b < 0x1_0000_0000 {
+                    if b < min_base {
+                        min_base = b;
+                    }
+                    if n_reg < FH_MAX_REGIONS {
+                        found[n_reg] = (b, b + sz, i as u8);
+                        n_reg += 1;
+                    }
                 }
             }
         }
     }
-    FH_ANCHOR.load(Ordering::Acquire) as usize
-}
-
-extern "C" fn lsd_frame_heap_alloc_hook(
-    size: u64,
-    from_top: u8,
-    align_kind: u32,
-    extra_align: u64,
-    heap_idx: u32,
-) -> usize {
-    let init_high = if (heap_idx as usize) < FH_MAX_HEAPS
-        && FH_REGIONS[heap_idx as usize].1.load(Ordering::Relaxed) == 0
-    {
-        let cp = FH_CURSORS_GLOBAL.load(Ordering::Relaxed) as *const u64;
-        if !cp.is_null() {
-            // SAFETY: valid guest .bss array; high 32 bits hold initial ring size before first top alloc.
-            unsafe { std::ptr::read_volatile(cp.add(heap_idx as usize)) >> 32 }
-        } else {
-            0
+    if n_reg == 0 || min_base == u64::MAX {
+        return;
+    }
+    let anchor = min_base & !0x00ff_ffff; // 16 MiB aligned anchor
+    let max_span = (FH_WORDS * 64 * 4096) as u64;
+    FH_ANCHOR.store(anchor, Ordering::Release);
+    let mut stored = 0usize;
+    let mut total_bytes = 0u64;
+    for &(b, e, hi) in &found[..n_reg] {
+        if (FH_ENABLED_MASK & (1u32 << hi)) == 0 {
+            continue;
         }
-    } else {
-        0
-    };
-    let orig_addr = ORIG_FH_ALLOC.load(Ordering::Relaxed) as usize;
-    let orig: extern "C" fn(u64, u8, u32, u64, u32) -> usize = unsafe { std::mem::transmute(orig_addr) };
-    let ptr = orig(size, from_top, align_kind, extra_align, heap_idx);
-    if ptr != 0 && size > 0 {
-        let anchor = fh_ensure_region(heap_idx, ptr, init_high);
-        if anchor != 0 && ptr >= anchor {
-            let max_span = FH_WORDS * 64 * 4096;
-            let off = ptr - anchor;
-            if off < max_span {
-                let end = (off + size as usize).min(max_span);
-                let lo_page = off >> 12;
-                let hi_page = (end - 1) >> 12;
-                let lo_w = lo_page >> 6;
-                let hi_w = (hi_page >> 6).min(FH_WORDS - 1);
-                let direct = TLS_FH_DIRTY.with(|cell| {
-                    let mut tls = cell.borrow_mut();
-                    if lo_w == hi_w {
-                        let count = (hi_page - lo_page) + 1;
-                        let mask = if count >= 64 { u64::MAX } else { ((1u64 << count) - 1) << (lo_page & 63) };
-                        tls.words[lo_w] |= mask;
-                    } else {
-                        let lo_mask = u64::MAX << (lo_page & 63);
-                        tls.words[lo_w] |= lo_mask;
-                        for w in (lo_w + 1)..hi_w {
-                            tls.words[w] = u64::MAX;
-                        }
-                        let hi_bits = (hi_page & 63) + 1;
-                        let hi_mask = if hi_bits >= 64 { u64::MAX } else { (1u64 << hi_bits) - 1 };
-                        tls.words[hi_w] |= hi_mask;
-                    }
-                    tls.has_dirty = true;
-                    if lo_w < tls.lo_w {
-                        tls.lo_w = lo_w;
-                    }
-                    if hi_w > tls.hi_w {
-                        tls.hi_w = hi_w;
-                    }
-                    !tls.has_closed
-                });
-                if direct {
-                    fh_mark_direct_dirty(lo_page, hi_page, lo_w, hi_w);
-                }
-                FH_STATS[0].fetch_add(1, Ordering::Relaxed);
-                FH_STATS[1].fetch_add(size, Ordering::Relaxed);
-            }
+        if b >= anchor && e - anchor <= max_span {
+            FH_REGIONS[stored].0.store(b, Ordering::Release);
+            FH_REGIONS[stored].1.store(e, Ordering::Release);
+            total_bytes += e - b;
+            stored += 1;
         }
     }
-    ptr
+    FH_REGIONS_INIT.store(true, Ordering::Release);
+    tracing::info!(
+        target: "victory_gpu::host",
+        "[LSD-FRAME-HEAP] registered {stored} ring slots ({:.1} MiB total: {desc}, anchor={anchor:#010x}) | slots: {slots_desc}",
+        total_bytes as f64 / (1024.0 * 1024.0)
+    );
+}
+
+#[inline(always)]
+fn fh_addr_in_regions(addr: usize) -> bool {
+    for r in &FH_REGIONS {
+        let e = r.1.load(Ordering::Relaxed) as usize;
+        if e == 0 {
+            break;
+        }
+        let b = r.0.load(Ordering::Relaxed) as usize;
+        if addr >= b && addr < e {
+            return true;
+        }
+    }
+    false
+}
+
+extern "C" fn lsd_frame_heap_flip_hook() {
+    if !FH_REGIONS_INIT.load(Ordering::Relaxed) {
+        fh_init_regions();
+    }
+    FH_STATS[0].fetch_add(1, Ordering::Relaxed);
+    let orig_addr = ORIG_FH_FLIP.load(Ordering::Relaxed) as usize;
+    let orig: extern "C" fn() = unsafe { std::mem::transmute(orig_addr) };
+    orig();
+}
+
+/// Replaces `rage::sysMemFlushCache(void* addr, size_t len)` (`GAME+0x4e4b670`).
+/// On x86-64 PC, PCIe DMA is cache-coherent so `clwb` is a no-op; we use RAGE's
+/// exact cache-writeback barrier to publish completed CPU writes directly to `FH_DIRTY`.
+extern "C" fn lsd_sys_flush_cache_hook(addr: usize, len: usize) {
+    if len == 0 || addr == 0 {
+        return;
+    }
+    if FH_REGIONS_INIT.load(Ordering::Acquire) {
+        let anchor = FH_ANCHOR.load(Ordering::Relaxed) as usize;
+        let max_span = FH_WORDS * 64 * 4096;
+        if anchor != 0 && addr >= anchor && addr - anchor < max_span && fh_addr_in_regions(addr) {
+            fh_mark_dirty_range(anchor, addr, len);
+            FH_STATS[5].fetch_add(1, Ordering::Relaxed);
+        }
+    }
 }
 
 #[inline]
 fn publish_tls_fh_dirty() {
-    if !FH_HOOK_INSTALLED.load(Ordering::Relaxed) {
-        return;
-    }
-    TLS_FH_DIRTY.with(|cell| {
-        let mut tls = cell.borrow_mut();
-        tls.has_closed = true;
-        if !tls.has_dirty {
-            return;
-        }
-        let lo = tls.lo_w;
-        let hi = tls.hi_w.min(FH_WORDS - 1);
-        for w in lo..=hi {
-            let m = tls.words[w];
-            if m != 0 {
-                tls.words[w] = 0;
-                FH_DIRTY[w].fetch_or(m, Ordering::Release);
-            }
-        }
-        tls.has_dirty = false;
-        tls.lo_w = FH_WORDS;
-        tls.hi_w = 0;
-        FH_HAS_DIRTY.store(true, Ordering::Release);
-    });
+    // No-op: `rage::sysMemFlushCache` publishes completed CPU writes directly.
 }
 
 fn install_frame_heap_hook(base: u64, size: u64) {
-    const RVA_FH_ALLOC: u64 = 0x31e30;
-    const RVA_FH_BASES: u64 = 0x77ae310;
-    const RVA_FH_CURSORS: u64 = 0x77ae340;
-    const PROLOGUE: [u8; 12] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53];
-    if size <= RVA_FH_CURSORS + 64 {
+    const RVA_FH_FLIP: u64 = 0x26784b0;
+    const RVA_FH_TABLE: u64 = 0x77ae1d0;
+    const RVA_FH_SIZES: u64 = 0x77ae260;
+    const RVA_FH_COUNTS: u64 = 0x77ae280;
+    const RVA_FH_IDX0: u64 = 0x77ae304;
+    // 1426784b0: movzbl 0x5135e4d(%rip), %eax  (7B -> 0x1477ae304)
+    // 1426784b7: xorl   %edx, %edx             (2B)
+    // 1426784b9: leaq   0x5135d10(%rip), %rcx  (7B -> 0x1477ae1d0)
+    const PROLOGUE: [u8; 16] = [
+        0x0f, 0xb6, 0x05, 0x4d, 0x5e, 0x13, 0x05,
+        0x31, 0xd2,
+        0x48, 0x8d, 0x0d, 0x10, 0x5d, 0x13, 0x05,
+    ];
+    if size <= RVA_FH_IDX0 + 64 {
         return;
     }
     unsafe {
@@ -1873,41 +1898,96 @@ fn install_frame_heap_hook(base: u64, size: u64) {
         };
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-        let p = (base + RVA_FH_ALLOC) as *mut u8;
-        if std::slice::from_raw_parts(p, 12) != PROLOGUE {
-            tracing::warn!(target: "victory_gpu::host", "[LSD-FRAME-HEAP] prologue mismatch at +0x31e30, skipping");
+        let p = (base + RVA_FH_FLIP) as *mut u8;
+        if std::slice::from_raw_parts(p, 16) != PROLOGUE {
+            tracing::warn!(target: "victory_gpu::host", "[LSD-FRAME-HEAP] prologue mismatch at +0x26784b0, skipping");
             return;
         }
         let tramp = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
         if tramp.is_null() {
             return;
         }
-        let write_jmp = |dst: *mut u8, target: u64| {
-            dst.write(0x48);
-            dst.add(1).write(0xb8);
-            std::ptr::copy_nonoverlapping(target.to_le_bytes().as_ptr(), dst.add(2), 8);
-            dst.add(10).write(0xff);
-            dst.add(11).write(0xe0);
-        };
-        std::ptr::copy_nonoverlapping(PROLOGUE.as_ptr(), tramp, 12);
-        write_jmp(tramp.add(12), base + RVA_FH_ALLOC + 12);
+        // Relocated prologue (38 bytes):
+        //   48 b8 <base+IDX0>   mov rax, base+0x77ae304
+        //   0f b6 00            movzx eax, byte ptr [rax]
+        //   31 d2               xor edx, edx
+        //   48 b9 <base+TABLE>  mov rcx, base+0x77ae1d0
+        //   49 ba <resume>      mov r10, base+0x26784c0
+        //   41 ff e2            jmp r10
+        let mut t = tramp;
+        t.write(0x48); t.add(1).write(0xb8);
+        std::ptr::copy_nonoverlapping((base + RVA_FH_IDX0).to_le_bytes().as_ptr(), t.add(2), 8);
+        t = t.add(10);
+        t.write(0x0f); t.add(1).write(0xb6); t.add(2).write(0x00);
+        t = t.add(3);
+        t.write(0x31); t.add(1).write(0xd2);
+        t = t.add(2);
+        t.write(0x48); t.add(1).write(0xb9);
+        std::ptr::copy_nonoverlapping((base + RVA_FH_TABLE).to_le_bytes().as_ptr(), t.add(2), 8);
+        t = t.add(10);
+        t.write(0x49); t.add(1).write(0xba);
+        std::ptr::copy_nonoverlapping((base + RVA_FH_FLIP + 16).to_le_bytes().as_ptr(), t.add(2), 8);
+        t = t.add(10);
+        t.write(0x41); t.add(1).write(0xff); t.add(2).write(0xe2);
         FlushInstructionCache(GetCurrentProcess(), tramp.cast(), 64);
 
-        ORIG_FH_ALLOC.store(tramp as u64, Ordering::Release);
-        FH_BASES_GLOBAL.store(base + RVA_FH_BASES, Ordering::Release);
-        FH_CURSORS_GLOBAL.store(base + RVA_FH_CURSORS, Ordering::Release);
+        ORIG_FH_FLIP.store(tramp as u64, Ordering::Release);
+        FH_TABLE_GLOBAL.store(base + RVA_FH_TABLE, Ordering::Release);
+        FH_SIZES_GLOBAL.store(base + RVA_FH_SIZES, Ordering::Release);
+        FH_COUNTS_GLOBAL.store(base + RVA_FH_COUNTS, Ordering::Release);
 
         let mut old = 0u32;
-        if VirtualProtect(p.cast(), 12, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
-            write_jmp(p, lsd_frame_heap_alloc_hook as *const () as u64);
+        if VirtualProtect(p.cast(), 16, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
+            let target = lsd_frame_heap_flip_hook as *const () as u64;
+            p.write(0x48);
+            p.add(1).write(0xb8);
+            std::ptr::copy_nonoverlapping(target.to_le_bytes().as_ptr(), p.add(2), 8);
+            p.add(10).write(0xff);
+            p.add(11).write(0xe0);
+            for k in 12..16 {
+                p.add(k).write(0x90);
+            }
             let mut tmp = 0u32;
-            VirtualProtect(p.cast(), 12, old, &mut tmp);
-            FlushInstructionCache(GetCurrentProcess(), p.cast(), 12);
+            VirtualProtect(p.cast(), 16, old, &mut tmp);
+            FlushInstructionCache(GetCurrentProcess(), p.cast(), 16);
             FH_HOOK_INSTALLED.store(true, Ordering::Release);
             tracing::info!(
                 target: "victory_gpu::host",
-                "[LSD-FRAME-HEAP] installed detour at +0x31e30 (base={base:#014x})"
+                "[LSD-FRAME-HEAP] installed Flip-init detour at +0x26784b0 (base={base:#014x})"
             );
+        }
+
+        // Hook `rage::sysMemFlushCache` (`GAME+0x4e4b670`, 30-byte `clwb` cache-writeback
+        // loop called by `grcFrameHeap::Flush`, skinning jobs, and 25+ other RAGE writers).
+        const RVA_FLUSH_CACHE: u64 = 0x4e4b670;
+        const FC_PROLOGUE: [u8; 16] = [
+            0x48, 0x8d, 0x44, 0x0a, 0xff,
+            0x48, 0x83, 0xe1, 0xc0,
+            0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let pfc = (base + RVA_FLUSH_CACHE) as *mut u8;
+        if std::slice::from_raw_parts(pfc, 16) == FC_PROLOGUE {
+            let mut old_fc = 0u32;
+            if VirtualProtect(pfc.cast(), 16, PAGE_EXECUTE_READWRITE, &mut old_fc) != 0 {
+                let target_fc = lsd_sys_flush_cache_hook as *const () as u64;
+                pfc.write(0x48);
+                pfc.add(1).write(0xb8);
+                std::ptr::copy_nonoverlapping(target_fc.to_le_bytes().as_ptr(), pfc.add(2), 8);
+                pfc.add(10).write(0xff);
+                pfc.add(11).write(0xe0);
+                for k in 12..16 {
+                    pfc.add(k).write(0x90);
+                }
+                let mut tmp_fc = 0u32;
+                VirtualProtect(pfc.cast(), 16, old_fc, &mut tmp_fc);
+                FlushInstructionCache(GetCurrentProcess(), pfc.cast(), 16);
+                tracing::info!(
+                    target: "victory_gpu::host",
+                    "[LSD-FRAME-HEAP] installed sysMemFlushCache detour at +0x4e4b670"
+                );
+            }
+        } else {
+            tracing::warn!(target: "victory_gpu::host", "[LSD-FRAME-HEAP] prologue mismatch at +0x4e4b670");
         }
     }
 }
@@ -1918,18 +1998,17 @@ fn install_frame_heap_hook(base: u64, size: u64) {
 /// `Some((new_from, new_to))` for any uncovered remainder.
 #[inline]
 pub(crate) fn fh_trim_range(mut from: usize, mut to: usize) -> Option<(usize, usize)> {
-    if !FH_HOOK_INSTALLED.load(Ordering::Relaxed) || from >= to {
+    if !FH_REGIONS_INIT.load(Ordering::Acquire) || from >= to {
         return Some((from, to));
     }
     let mut trimmed = false;
-    // Two passes handle overlapping/adjacent regions in any order (heap_idx 1..3).
     for _ in 0..2 {
         for r in &FH_REGIONS {
-            let e = r.1.load(Ordering::Acquire) as usize;
+            let e = r.1.load(Ordering::Relaxed) as usize;
             if e == 0 {
                 continue;
             }
-            let b = r.0.load(Ordering::Acquire) as usize;
+            let b = r.0.load(Ordering::Relaxed) as usize;
             if from >= b && to <= e {
                 FH_STATS[4].fetch_add(1, Ordering::Relaxed);
                 return None;
@@ -1957,34 +2036,22 @@ pub(crate) fn fh_trim_range(mut from: usize, mut to: usize) -> Option<(usize, us
 
 pub(crate) fn drain_fh_dirty(out: &mut Vec<(usize, usize)>) -> Option<usize> {
     out.clear();
-    if !FH_HOOK_INSTALLED.load(Ordering::Relaxed) {
+    if !FH_REGIONS_INIT.load(Ordering::Acquire) {
         return None;
     }
     let anchor = FH_ANCHOR.load(Ordering::Acquire) as usize;
     if anchor == 0 {
         return None;
     }
-    if !FH_HAS_DIRTY.swap(false, Ordering::AcqRel) && !FH_HAS_LAG.load(Ordering::Acquire) {
+    if !FH_HAS_DIRTY.swap(false, Ordering::AcqRel) {
         return Some(anchor);
     }
-    static LAG: OnceLock<Mutex<([u64; FH_WORDS], [u64; FH_WORDS])>> = OnceLock::new();
-    let mut lag = LAG.get_or_init(|| Mutex::new(([0u64; FH_WORDS], [0u64; FH_WORDS]))).lock().unwrap_or_else(|e| e.into_inner());
-    let mut any_next_lag = false;
     let max_span = FH_WORDS * 64 * 4096;
     let mut run_start: Option<usize> = None;
     let mut run_end: usize = 0;
     let mut flushed_bytes: u64 = 0;
     for w in 0..FH_WORDS {
-        let closed_m = FH_DIRTY[w].swap(0, Ordering::AcqRel);
-        let direct_m = FH_DIRTY_DIRECT[w].swap(0, Ordering::AcqRel);
-        let l0 = lag.0[w];
-        let l1 = lag.1[w];
-        lag.0[w] = direct_m;
-        lag.1[w] = l0;
-        if direct_m != 0 || l0 != 0 {
-            any_next_lag = true;
-        }
-        let mut mask = closed_m | direct_m | l0 | l1;
+        let mut mask = FH_DIRTY[w].swap(0, Ordering::AcqRel);
         if mask == 0 {
             if let Some(s) = run_start.take() {
                 let len = (run_end - s).min(max_span - s);
@@ -2018,8 +2085,6 @@ pub(crate) fn drain_fh_dirty(out: &mut Vec<(usize, usize)>) -> Option<usize> {
             mask &= mask - 1;
         }
     }
-    FH_HAS_LAG.store(any_next_lag, Ordering::Release);
-    drop(lag);
     if let Some(s) = run_start.take() {
         let len = (run_end - s).min(max_span - s);
         if len > 0 {
@@ -2037,15 +2102,16 @@ pub(crate) fn drain_fh_dirty(out: &mut Vec<(usize, usize)>) -> Option<usize> {
         && last.elapsed() >= Duration::from_secs(15)
     {
         *last = Instant::now();
-        let allocs = FH_STATS[0].load(Ordering::Relaxed);
-        let ab = FH_STATS[1].load(Ordering::Relaxed);
+        let flips = FH_STATS[0].load(Ordering::Relaxed);
+        let pb = FH_STATS[1].load(Ordering::Relaxed);
         let flushes = FH_STATS[2].load(Ordering::Relaxed);
         let fb = FH_STATS[3].load(Ordering::Relaxed);
         let skipped = FH_STATS[4].load(Ordering::Relaxed);
+        let fc = FH_STATS[5].load(Ordering::Relaxed);
         tracing::info!(
             target: "victory_gpu::host",
-            "[LSD-FRAME-HEAP] allocs={allocs} ({:.1} MB) | flushes={flushes} ({:.1} MB) | skipped={skipped}",
-            ab as f64 / (1024.0 * 1024.0),
+            "[LSD-FRAME-HEAP] flips={flips} fc={fc} pub={:.1}MB | flushes={flushes} ({:.1}MB) | skipped={skipped}",
+            pb as f64 / (1024.0 * 1024.0),
             fb as f64 / (1024.0 * 1024.0),
         );
     }
