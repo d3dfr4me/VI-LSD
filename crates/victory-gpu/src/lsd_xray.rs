@@ -61,6 +61,14 @@ pub fn exact_readback_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_EXACT_READBACK").is_some_and(|v| v != "0"))
 }
 
+/// Victory-LSD: snap sub-64KiB refreshes on never-GPU-written buffers to full
+/// 64 KiB `watch::PAGE` boundaries so `copied.pages[p]` is recorded and static
+/// level geometry / read-only buffers never re-watch or re-copy every frame.
+pub fn page_snap_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_PAGE_SNAP").is_some_and(|v| v != "0"))
+}
+
 static READBACK_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static READBACK_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static READBACK_ALLOWED: AtomicU64 = AtomicU64::new(0);
@@ -1135,9 +1143,14 @@ fn callsite_map() -> &'static Mutex<HashMap<(&'static str, Vec<u64>), u64>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Capture guest RVA call stack at an HLE / D3D12X boundary (flag-gated, sampled after warm-up).
+pub fn callsite_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_LSD_XRAY").ok().as_deref() == Some("2"))
+}
+
+/// Capture guest RVA call stack at an HLE / D3D12X boundary (only when `VICTORY_LSD_XRAY=2`).
 pub fn record_callsite(tag: &'static str) {
-    if !on() {
+    if !callsite_on() {
         return;
     }
     let n = CALLSITE_SAMPLES.fetch_add(1, Ordering::Relaxed);
@@ -1403,6 +1416,26 @@ fn up_stats() -> &'static Mutex<HashMap<u64, UpStat>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+// 0: watch_us, 1: watch_calls, 2: copy_stale_us, 3: copy_stale_calls, 4: not_watched_us, 5: not_watched_calls, 6: not_watched_bytes
+static UPDATE_PROF: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+#[inline]
+pub(crate) fn record_update_prof(watch_us: u64, stale_us: u64, nw_us: u64, nw_bytes: u64) {
+    if watch_us > 0 {
+        UPDATE_PROF[0].fetch_add(watch_us, Ordering::Relaxed);
+        UPDATE_PROF[1].fetch_add(1, Ordering::Relaxed);
+    }
+    if stale_us > 0 {
+        UPDATE_PROF[2].fetch_add(stale_us, Ordering::Relaxed);
+        UPDATE_PROF[3].fetch_add(1, Ordering::Relaxed);
+    }
+    if nw_bytes > 0 || nw_us > 0 {
+        UPDATE_PROF[4].fetch_add(nw_us, Ordering::Relaxed);
+        UPDATE_PROF[5].fetch_add(1, Ordering::Relaxed);
+        UPDATE_PROF[6].fetch_add(nw_bytes, Ordering::Relaxed);
+    }
+}
+
 pub(crate) fn record_copy_up(start: u64, len: u64, wc: bool, card: bool, bytes: u64, elapsed_us: u64) {
     if !on() || bytes == 0 {
         return;
@@ -1619,22 +1652,63 @@ pub(crate) fn maybe_report() {
         }
     }
 
-    // 5. CPU -> GPU copy-up Top-12 VA heatmap
+    // 5. CPU -> GPU copy-up Top-12 VA heatmap (windowed per 15s interval so steady-state gameplay is crystal clear)
     {
-        let map = up_stats().lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = up_stats().lock().unwrap_or_else(|e| e.into_inner());
         let mut rows: Vec<(u64, u64, bool, bool, u64, u64, u64)> = map
             .iter()
             .map(|(&va, s)| (va, s.len, s.wc, s.card, s.calls, s.bytes, s.elapsed_us))
             .collect();
+        map.clear();
         let total_us: u64 = rows.iter().map(|r| r.6).sum();
         let total_mb: f64 = rows.iter().map(|r| r.5).sum::<u64>() as f64 / (1024.0 * 1024.0);
+        // Arena breakdown: [0]=32bit(<4GB), [1]=stream(0x05..0x09), [2]=gfx_09(0x09..0x0a), [3]=wc_0a(>=0x0a), [4]=other
+        let mut arena_us = [0u64; 5];
+        let mut arena_bytes = [0u64; 5];
+        let mut arena_calls = [0u64; 5];
+        for &(va, _len, _wc, _card, calls, bytes, us) in &rows {
+            let idx = if va < 0x1_0000_0000 {
+                0
+            } else if va >= 0x5_0000_0000 && va < 0x9_0000_0000 {
+                1
+            } else if va >= 0x9_0000_0000 && va < 0xa_0000_0000 {
+                2
+            } else if va >= 0xa_0000_0000 && va < 0xc_0000_0000 {
+                3
+            } else {
+                4
+            };
+            arena_us[idx] += us;
+            arena_bytes[idx] += bytes;
+            arena_calls[idx] += calls;
+        }
         rows.sort_by(|a, b| b.6.cmp(&a.6).then_with(|| b.5.cmp(&a.5)));
+        let w_us = UPDATE_PROF[0].swap(0, Ordering::Relaxed);
+        let w_c = UPDATE_PROF[1].swap(0, Ordering::Relaxed);
+        let s_us = UPDATE_PROF[2].swap(0, Ordering::Relaxed);
+        let s_c = UPDATE_PROF[3].swap(0, Ordering::Relaxed);
+        let nw_us = UPDATE_PROF[4].swap(0, Ordering::Relaxed);
+        let nw_c = UPDATE_PROF[5].swap(0, Ordering::Relaxed);
+        let nw_b = UPDATE_PROF[6].swap(0, Ordering::Relaxed);
         tracing::info!(
             target: "victory_gpu::host",
-            "[LSD-XRAY][COPYUP] buffers={} total_time={:.1} ms copied={:.1} MB",
+            "[LSD-XRAY][UPDATE-15S] watch={:.1}ms(c={w_c}) stale={:.1}ms(c={s_c}) not_watched={:.1}ms(c={nw_c}, {:.1}MB)",
+            w_us as f64 / 1000.0,
+            s_us as f64 / 1000.0,
+            nw_us as f64 / 1000.0,
+            nw_b as f64 / (1024.0 * 1024.0),
+        );
+        tracing::info!(
+            target: "victory_gpu::host",
+            "[LSD-XRAY][COPYUP-15S] buffers={} total_time={:.1} ms copied={:.1} MB | 32b={:.1}ms({:.0}MB,c={}) stream05={:.1}ms({:.0}MB,c={}) gfx09={:.1}ms({:.0}MB,c={}) wc0a={:.1}ms({:.0}MB,c={}) oth={:.1}ms",
             rows.len(),
             total_us as f64 / 1000.0,
-            total_mb
+            total_mb,
+            arena_us[0] as f64 / 1000.0, arena_bytes[0] as f64 / (1024.0 * 1024.0), arena_calls[0],
+            arena_us[1] as f64 / 1000.0, arena_bytes[1] as f64 / (1024.0 * 1024.0), arena_calls[1],
+            arena_us[2] as f64 / 1000.0, arena_bytes[2] as f64 / (1024.0 * 1024.0), arena_calls[2],
+            arena_us[3] as f64 / 1000.0, arena_bytes[3] as f64 / (1024.0 * 1024.0), arena_calls[3],
+            arena_us[4] as f64 / 1000.0,
         );
         for (i, (va, len, wc, card, calls, bytes, us)) in rows.iter().take(12).enumerate() {
             let kind = match (*wc, *card) {

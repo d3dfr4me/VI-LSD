@@ -4919,7 +4919,7 @@ impl Shadow {
 
     /// [`Shadow::update`] of `[from, to)` (inside the buffer) where no
     /// shader writes.
-    fn update_free(&self, mut from: usize, to: usize) -> usize {
+    fn update_free(&self, mut from: usize, mut to: usize) -> usize {
         if self.is_giant_heap()
             && let Some((rbase, rend)) = crate::lsd_xray::ring_range()
         {
@@ -4933,12 +4933,34 @@ impl Shadow {
                 }
             }
         }
+        // Victory-LSD: on never-GPU-written shadows (static level geometry in
+        // 0x05..0x08, read-only VB/IB/CBs in 0x09..), nothing on the card is
+        // writing adjacent bytes inside the same 64 KiB `PAGE`. Expanding
+        // sub-page refreshes to full 64 KiB `PAGE` boundaries (clamped to the
+        // shadow) lets `copy_stale` stamp `copied.pages[p] = now`, eliminating
+        // ~90k redundant `watch::writes` calls and ~5.9 GB / 15s of re-copies.
+        if crate::lsd_xray::page_snap_on()
+            && !self.written.load(Ordering::Relaxed)
+            && !self.has_pending.load(Ordering::Relaxed)
+        {
+            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+            from = (from & !(PAGE - 1)).max(start);
+            to = to.next_multiple_of(PAGE).min(end);
+        }
+        let xray = crate::lsd_xray::on();
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+            let wt0 = xray.then(std::time::Instant::now);
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
+                let w_us = wt0.map_or(0, |t| t.elapsed().as_micros() as u64);
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                let st0 = xray.then(std::time::Instant::now);
                 let copied = self.copy_stale(from, to, now, &written);
+                let s_us = st0.map_or(0, |t| t.elapsed().as_micros() as u64);
+                if xray {
+                    crate::lsd_xray::record_update_prof(w_us, s_us, 0, 0);
+                }
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -4954,7 +4976,20 @@ impl Shadow {
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        let nwt0 = xray.then(std::time::Instant::now);
         self.copy(from, to);
+        if let Some(t0) = nwt0 {
+            let us = t0.elapsed().as_micros() as u64;
+            crate::lsd_xray::record_update_prof(0, 0, us, (to - from) as u64);
+            crate::lsd_xray::record_copy_up(
+                self.start,
+                self.len,
+                self.write_combined(),
+                self.card.is_some(),
+                (to - from) as u64,
+                us,
+            );
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
