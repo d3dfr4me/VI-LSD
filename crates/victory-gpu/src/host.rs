@@ -537,7 +537,7 @@ fn sweep() {
             let mib = |x: u64| x >> 20;
             tracing::info!(
                 target: "victory_gpu::host",
-                "[LSD-RAM-XRAY] dxgi(loc={}/{}MB nloc={}/{}MB) | loose(cnt={} sys={}MB[s05={} g09={} 32b={} oth={}] bar={}MB cov={}MB unsized={}MB copied={}MB mapped={}MB | pin: arc={}MB com={}MB rec={}MB evict={}MB unmap={}MB sweep={}MB) | pool(tex={}MB stg={}MB live_stg={}MB) | up(scr={}MB oth={}MB sp={}MB snd={}MB) | lists(alive={} fresh={} idle={} prel={}) | valloc(bef={}MB oth={}MB) ret={}",
+                "[LSD-RAM-XRAY] dxgi(loc={}/{}MB nloc={}/{}MB) | loose(cnt={} sys={}MB[s05={} g09={} 32b={} oth={}] bar={}MB cov={}MB unsized={}MB copied={}MB mapped={}MB | pin: arc={}MB com={}MB rec={}MB evict={}MB unmap={}MB sweep={}MB) | pool(tex={}MB stg={}MB live_stg={}MB) | up(scr={}MB oth={}MB sp={}MB snd={}MB) | lists(alive={} fresh={} idle={} prel={}) | valloc(bef={}MB chg={}MB oth={}MB) ret={}",
                 mib(loc_u), mib(loc_b), mib(nloc_u), mib(nloc_b),
                 b.loose_cnt, mib(b.loose_sys), mib(b.loose_s05), mib(b.loose_g09), mib(b.loose_32b), mib(b.loose_oth),
                 mib(b.loose_bar), mib(b.loose_cover), mib(b.loose_unsized), mib(b.loose_copied), mib(b.loose_mapped),
@@ -545,7 +545,7 @@ fn sweep() {
                 pool_tex_mb, pool_stg_mb, mib(tex_stg),
                 mib(alive_scratch), mib(alive_other_up), mib(up_sp), mib(send_sp),
                 alive_lists, fresh_lists, idle_lists, preludes_alive,
-                mib(b.valloc_before), mib(b.valloc_other), retired_cnt
+                mib(b.valloc_before), mib(b.valloc_chgonly), mib(b.valloc_other), retired_cnt
             );
         }
     }
@@ -2488,10 +2488,15 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
-                    SPARE_KEPT
+                let cap = if crate::list::lazy_list_host() {
+                    32 << 20
                 } else {
                     SPARE_MOST
+                };
+                let limit = if keep_freed() && !crate::residency::limited_host_ram() && !crate::list::lazy_list_host() {
+                    SPARE_KEPT
+                } else {
+                    cap
                 };
                 spare.give(chunk, size, limit)
             } else {
@@ -7247,7 +7252,8 @@ impl HostList {
             return;
         };
         let mut kept = PRELUDES.lock().unwrap_or_else(|e| e.into_inner());
-        if kept.len() < PRELUDES_KEPT {
+        let prel_cap = if crate::list::lazy_list_host() { 64 } else { PRELUDES_KEPT };
+        if kept.len() < prel_cap {
             kept.push(prelude);
         } else {
             drop(kept);

@@ -2034,6 +2034,87 @@ pub(crate) fn fh_trim_range(mut from: usize, mut to: usize) -> Option<(usize, us
     Some((from, to))
 }
 
+/// Snapshot of active `grcFrameHeap` (`h1..h3`) intervals, sorted and merged.
+#[inline]
+pub(crate) fn fh_regions_snapshot(out: &mut [(usize, usize); 20]) -> usize {
+    if !FH_REGIONS_INIT.load(Ordering::Acquire) {
+        return 0;
+    }
+    let mut n = 0usize;
+    for r in &FH_REGIONS {
+        let e = r.1.load(Ordering::Relaxed) as usize;
+        if e == 0 {
+            continue;
+        }
+        let b = r.0.load(Ordering::Relaxed) as usize;
+        if b < e && n < out.len() {
+            out[n] = (b, e);
+            n += 1;
+        }
+    }
+    sort_and_merge_ranges(out, n)
+}
+
+/// Returns all permanently-mapped Guest RAM intervals inside the 178 MiB low-32-bit
+/// giant heap that can be streamed directly Guest RAM -> D3D12 `UPLOAD` in `send::take()`
+/// without touching `shadow.data` (`Region 3` ring + `grcFrameHeap` `h1..h3`), sorted and merged.
+#[inline]
+pub(crate) fn giant_direct_ranges() -> ([(usize, usize); 20], usize) {
+    let mut out = [(0usize, 0usize); 20];
+    let mut n = 0usize;
+    if ring_hook_on()
+        && let Some((b, e)) = ring_range()
+        && b < e
+    {
+        out[n] = (b, e);
+        n += 1;
+    }
+    if frame_heap_on() && FH_REGIONS_INIT.load(Ordering::Acquire) {
+        for r in &FH_REGIONS {
+            let e = r.1.load(Ordering::Relaxed) as usize;
+            if e == 0 {
+                continue;
+            }
+            let b = r.0.load(Ordering::Relaxed) as usize;
+            if b < e && n < out.len() {
+                out[n] = (b, e);
+                n += 1;
+            }
+        }
+    }
+    let merged = sort_and_merge_ranges(&mut out, n);
+    (out, merged)
+}
+
+#[inline]
+fn sort_and_merge_ranges(arr: &mut [(usize, usize)], n: usize) -> usize {
+    if n <= 1 {
+        return n;
+    }
+    // Insertion sort on <= 20 items (zero allocation, branch-friendly).
+    for i in 1..n {
+        let key = arr[i];
+        let mut j = i;
+        while j > 0 && arr[j - 1].0 > key.0 {
+            arr[j] = arr[j - 1];
+            j -= 1;
+        }
+        arr[j] = key;
+    }
+    let mut w = 0usize;
+    for i in 1..n {
+        if arr[i].0 <= arr[w].1 {
+            if arr[i].1 > arr[w].1 {
+                arr[w].1 = arr[i].1;
+            }
+        } else {
+            w += 1;
+            arr[w] = arr[i];
+        }
+    }
+    w + 1
+}
+
 pub(crate) fn drain_fh_dirty(out: &mut Vec<(usize, usize)>) -> Option<usize> {
     out.clear();
     if !FH_REGIONS_INIT.load(Ordering::Acquire) {

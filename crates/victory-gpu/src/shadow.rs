@@ -2791,20 +2791,29 @@ pub(crate) fn flush_ring_dirty() {
         if runs.is_empty() {
             return;
         }
-        // `send::take()` only reads Guest RAM directly for `ring_bounds` (Region 3)
-        // or when `shadow.direct_upload_eligible()` is true; otherwise it reads from
-        // `shadow.data` (`Card::valloc_base`), so non-Region-3 `grcFrameHeap` runs
-        // MUST copy into `shadow.data` whenever `!shadow.direct_upload_eligible()`.
+        // `send::take()` reads Guest RAM directly for both `ring_range()` (Region 3)
+        // and `fh_regions` (`grcFrameHeap` h1..h3), as well as any `direct_upload_eligible()`
+        // shadow, so neither Region 3 nor `grcFrameHeap` needs to copy into `shadow.data`!
         let direct_upload = crate::host::send_own()
             && shadow.card.is_some()
             && !shadow.mapped
             && !crate::host::upcheck::on()
-            && (is_ring3 || shadow.direct_upload_eligible());
+            && (is_ring3 || crate::lsd_xray::frame_heap_on() || shadow.direct_upload_eligible());
         if !direct_upload {
             shadow.ensure_staging_committed();
         }
         let sstart = shadow.start as usize;
         let slen = shadow.len as usize;
+        // For `grcFrameHeap` runs, clamp 4 KiB dirty pages to the exact `FH_REGIONS`
+        // intervals so inter-slot header bytes (e.g. 16-128B gaps before `h3[*]`)
+        // are never emitted outside `FH_REGIONS`.
+        let mut fh_buf = [(0usize, 0usize); 20];
+        let fh_len = if !is_ring3 {
+            crate::lsd_xray::fh_regions_snapshot(&mut fh_buf)
+        } else {
+            0
+        };
+        let fh_regs = &fh_buf[..fh_len];
         // For non-Region-3 (`grcFrameHeap`) runs, never overwrite ranges that GPU
         // shaders are currently writing (`shadow.pending`).
         let mut busy: Vec<(usize, usize)> = if !is_ring3 && shadow.has_pending.load(Ordering::Acquire) {
@@ -2843,30 +2852,48 @@ pub(crate) fn flush_ring_dirty() {
                 shadow.card_changed(dst_off, dst_off + n);
             }
         };
-        for &(off, len) in runs.iter() {
-            let guest_from = base_va + off;
-            let guest_to = guest_from + len;
+        let emit_clamped = |mut at: usize, to: usize| {
             if busy.is_empty() {
-                emit_sub(guest_from, guest_to);
+                emit_sub(at, to);
             } else {
-                let mut at = guest_from;
                 for &(pa, pe) in &busy {
                     if pe <= at {
                         continue;
                     }
-                    if pa >= guest_to {
+                    if pa >= to {
                         break;
                     }
                     if pa > at {
                         emit_sub(at, pa);
                     }
                     at = at.max(pe);
-                    if at >= guest_to {
+                    if at >= to {
                         break;
                     }
                 }
-                if at < guest_to {
-                    emit_sub(at, guest_to);
+                if at < to {
+                    emit_sub(at, to);
+                }
+            }
+        };
+        for &(off, len) in runs.iter() {
+            let guest_from = base_va + off;
+            let guest_to = guest_from + len;
+            if is_ring3 || fh_regs.is_empty() {
+                emit_clamped(guest_from, guest_to);
+            } else {
+                for &(rb, re) in fh_regs {
+                    if re <= guest_from {
+                        continue;
+                    }
+                    if rb >= guest_to {
+                        break;
+                    }
+                    let lo = guest_from.max(rb);
+                    let hi = guest_to.min(re);
+                    if lo < hi {
+                        emit_clamped(lo, hi);
+                    }
                 }
             }
         }

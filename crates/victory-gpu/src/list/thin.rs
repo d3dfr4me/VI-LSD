@@ -66,6 +66,8 @@ pub(super) struct Front {
     words: Vec<u64>,
     closed: bool,
     submitted: bool,
+    /// True once any command beyond the initial `RESET` has been recorded.
+    non_empty: bool,
 }
 
 impl Drop for Front {
@@ -92,6 +94,7 @@ impl Front {
         self.recording = Some(Arc::new(Recording::new(kind)));
         self.closed = false;
         self.submitted = false;
+        self.non_empty = false;
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -99,6 +102,9 @@ impl Front {
     fn put(&mut self, op: u64, args: &[u64]) {
         if self.closed || self.recording.is_none() {
             return;
+        }
+        if op != RESET && op != CLOSE {
+            self.non_empty = true;
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
@@ -112,6 +118,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.non_empty = true;
         let at = self.words.len();
         self.words.push(0);
         self.words.extend_from_slice(args);
@@ -154,6 +161,15 @@ impl Front {
             return;
         }
         crate::lsd_xray::publish_tls_ring_dirty();
+        if super::lazy_list_host() && !self.non_empty {
+            // Empty recording (`RESET` + `CLOSE` only, e.g. 650+ pooled command lists
+            // created and immediately closed at startup): skip worker translation and
+            // avoid allocating a `HostList` (2 D3D12 command allocators + 2 lists).
+            self.closed = true;
+            self.words.clear();
+            self.recording = None;
+            return;
+        }
         self.put(CLOSE, &[]);
         self.closed = true;
         self.hand_over();

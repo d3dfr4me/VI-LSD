@@ -245,46 +245,62 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     }
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize, bool)> = Vec::new();
-    // (from, ranges, to, ring_work, direct_all_guest)
-    let mut work: Vec<(usize, &[(usize, usize)], usize, Option<(usize, usize, usize)>, bool)> = Vec::new();
-    let ring_direct = crate::lsd_xray::ring_hook_on() && !crate::host::upcheck::on();
-    let ring_bounds = ring_direct.then(crate::lsd_xray::ring_range).flatten();
+    // (from, sstart, ranges, to, use_giant_direct, direct_all_guest)
+    let mut work: Vec<(usize, usize, &[(usize, usize)], usize, bool, bool)> = Vec::new();
+    let (direct_buf, direct_len) = if !crate::host::upcheck::on() {
+        crate::lsd_xray::giant_direct_ranges()
+    } else {
+        ([(0usize, 0usize); 20], 0)
+    };
+    let direct_ranges = &direct_buf[..direct_len];
+    let in_direct = |ga: usize, gb: usize| -> bool {
+        direct_ranges.iter().any(|&(rb, re)| ga >= rb && gb <= re)
+    };
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
         let sstart = shadow.span().0 as usize;
         let direct_all = shadow.direct_upload_eligible();
         let from = if direct_all { sstart } else { shadow.card_data() as usize };
-        let direct = if shadow.is_giant_heap() { ring_bounds } else { None };
+        let use_giant_direct = shadow.is_giant_heap() && !direct_ranges.is_empty();
         if direct_all {
             for &(a, to, n) in &copy.runs {
                 let ga = sstart + a;
                 let gb = ga + n;
-                // Region 3 is permanently committed RAM -> raw memcpy; all other guest ranges use SEH-safe copy_mapped.
-                let is_ring3 = direct.is_some_and(|(rbase, rend)| ga >= rbase && gb <= rend);
-                moves.push((ga, memory.data + to as usize, n, !is_ring3));
+                // Region 3 & grcFrameHeap h1..h3 are permanently committed RAM -> raw memcpy;
+                // all other guest ranges use SEH-safe copy_mapped.
+                let is_perm = use_giant_direct && in_direct(ga, gb);
+                moves.push((ga, memory.data + to as usize, n, !is_perm));
             }
-        } else if let Some((rbase, rend)) = direct {
+        } else if use_giant_direct {
             for &(a, to, n) in &copy.runs {
                 let ga = sstart + a;
                 let gb = ga + n;
                 let dst = memory.data + to as usize;
-                if gb <= rbase || ga >= rend {
-                    moves.push((from + a, dst, n, false));
-                } else {
-                    // Exact 3-way split around Region 3 `[rbase, rend)`:
-                    // bytes inside Region 3 are copied directly from Guest RAM!
-                    if ga < rbase {
-                        let part = rbase - ga;
-                        moves.push((from + a, dst, part, false));
+                // Split `[ga, gb)` against sorted disjoint permanently-mapped direct ranges
+                // (`Region 3` + `grcFrameHeap` h1..h3): bytes inside read directly from Guest RAM!
+                let mut at = ga;
+                for &(rbase, rend) in direct_ranges {
+                    if rend <= at {
+                        continue;
                     }
-                    let lo = ga.max(rbase);
+                    if rbase >= gb {
+                        break;
+                    }
+                    if at < rbase {
+                        let part = rbase - at;
+                        moves.push((from + (at - sstart), dst + (at - ga), part, false));
+                        at = rbase;
+                    }
                     let hi = gb.min(rend);
-                    if lo < hi {
-                        moves.push((lo, dst + (lo - ga), hi - lo, false));
+                    if at < hi {
+                        moves.push((at, dst + (at - ga), hi - at, false));
+                        at = hi;
                     }
-                    if gb > rend {
-                        let part = gb - rend;
-                        moves.push((from + (rend - sstart), dst + (rend - ga), part, false));
+                    if at >= gb {
+                        break;
                     }
+                }
+                if at < gb {
+                    moves.push((from + (at - sstart), dst + (at - ga), gb - at, false));
                 }
             }
         } else {
@@ -292,23 +308,22 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
         }
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
-        let ring_work = direct.map(|(rbase, rend)| (sstart, rbase, rend));
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
             let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
             if words > 0 {
-                work.push((from, ranges, to, ring_work, direct_all));
+                work.push((from, sstart, ranges, to, use_giant_direct, direct_all));
                 to += words * 8;
             }
         }
     }
     let one = |i: usize| {
-        let (from, ranges, to, ring_work, direct_all) = work[i];
+        let (from, sstart, ranges, to, use_giant_direct, direct_all) = work[i];
         let mut to = to as *mut [u32; 2];
         let mut buf = [0u8; SHORT];
         for &(a, b) in ranges.iter().filter(|r| short(r)) {
             if direct_all {
-                let is_ring3 = ring_work.is_some_and(|(sstart, rbase, rend)| sstart + a >= rbase && sstart + b <= rend);
-                if !is_ring3 {
+                let is_perm = use_giant_direct && in_direct(sstart + a, sstart + b);
+                if !is_perm {
                     let n = b - a;
                     crate::host::copy_mapped(buf.as_mut_ptr(), (from + a) as *const u8, n, false);
                     for k in (0..n).step_by(4) {
@@ -322,17 +337,38 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
                     continue;
                 }
             }
-            let src_base = match ring_work {
-                Some((sstart, rbase, rend)) if sstart + a >= rbase && sstart + b <= rend => sstart,
-                _ => from,
-            };
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (or permanently mapped Region 3
-                // guest RAM) and inside the memory, which has room for every pair.
-                unsafe {
-                    let word = ((src_base + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
+            if use_giant_direct && in_direct(sstart + a, sstart + b) {
+                for offset in (a..b).step_by(4) {
+                    // SAFETY: inside permanently mapped Region 3 / grcFrameHeap guest RAM
+                    // and inside `memory`, which has room for every pair.
+                    unsafe {
+                        let word = ((sstart + offset) as *const u32).read_unaligned();
+                        to.write([offset as u32, word]);
+                        to = to.add(1);
+                    }
+                }
+            } else if use_giant_direct && !direct_all {
+                for offset in (a..b).step_by(4) {
+                    let src_base = if in_direct(sstart + offset, sstart + offset + 4) {
+                        sstart
+                    } else {
+                        from
+                    };
+                    // SAFETY: inside either permanently mapped guest RAM or `shadow.data`.
+                    unsafe {
+                        let word = ((src_base + offset) as *const u32).read_unaligned();
+                        to.write([offset as u32, word]);
+                        to = to.add(1);
+                    }
+                }
+            } else {
+                for offset in (a..b).step_by(4) {
+                    // SAFETY: inside the copy's mapping and inside `memory`, which has room for every pair.
+                    unsafe {
+                        let word = ((from + offset) as *const u32).read_unaligned();
+                        to.write([offset as u32, word]);
+                        to = to.add(1);
+                    }
                 }
             }
         }

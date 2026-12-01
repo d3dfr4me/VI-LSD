@@ -335,7 +335,7 @@ pub(crate) fn lazy_list_host() -> bool {
 
 #[cfg(windows)]
 fn idle_most_count() -> usize {
-    if lazy_list_host() { 256 } else { IDLE_MOST.0 }
+    if lazy_list_host() { 64 } else { IDLE_MOST.0 }
 }
 
 /// Returns an unsubmitted `HostList` (e.g. from an abandoned `thin::Recording`)
@@ -781,7 +781,9 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
+        host: crate::host::host()
+            .filter(|_| !thin && !(lazy_list_host() && thin::on()))
+            .and_then(|h| match h.new_list() {
             Ok(list) => Some(list),
             Err(e) => {
                 tracing::warn!(error = %e, "no host command list");
