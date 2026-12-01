@@ -4179,12 +4179,32 @@ impl HostHeap {
     }
 
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
-    /// resource (diagnostics: a buffer view's slot must show the host copy
-    /// that is brought up to date for it).
-    #[cfg(feature = "diagnostics")]
+    /// resource (a buffer view's slot must show the host copy that is brought
+    /// up to date for it).
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
-        let shown = self.kept_in(index)?;
-        Some(windows::core::Interface::as_raw(&shown) == windows::core::Interface::as_raw(buffer))
+        use windows::core::Interface;
+        let slot = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
+        let shown = slot.as_ref()?;
+        Some(shown.as_raw() == buffer.as_raw())
+    }
+
+    /// Victory-LSD (`VICTORY_LSD_DEDUP_LOOSE=1`): if title slot `index` currently
+    /// views a superseded 128 KiB `LOOSE` window instead of `buffer` (now a 4 MiB
+    /// window covering the same cell), unmake and remirror `index` so the slot
+    /// views `buffer` and releases the old window's COM ref for eviction.
+    pub(crate) fn ensure_shows(&self, index: u32, handle: u64, buffer: &ID3D12Resource) -> bool {
+        if self.shows(index, buffer) != Some(false) {
+            return false;
+        }
+        {
+            let _made = self.made.lock(index);
+            if self.shows(index, buffer) != Some(false) {
+                return false;
+            }
+            self.unmake(index);
+        }
+        let _ = self.mirror(index, handle, true);
+        true
     }
 
     /// What the queue of textures picked by index knows of title slot

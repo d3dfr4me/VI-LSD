@@ -6936,9 +6936,18 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
+/// Victory-LSD: reuse an existing 4 MiB `LOOSE` window for sized asks inside the
+/// same 4 MiB cell (`VICTORY_LSD_DEDUP_LOOSE=1`), eliminating ~1.0 GB of duplicate
+/// 128 KiB + 4 MiB `stream05` windows.
+pub(crate) fn dedup_loose_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_DEDUP_LOOSE").is_some_and(|v| v != "0"))
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { unsized_window() } else { window() });
+    let try_cell = dedup_loose_on() && !unsized_ask && fine() && end <= cell + WINDOW;
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)
@@ -6959,12 +6968,20 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        if try_cell && let Some(shadow) = map.get(&(cell, WINDOW)) {
+            note(shadow);
+            return Some(shadow.clone());
+        }
         if let Some(shadow) = map.get(&named) {
             note(shadow);
             return Some(shadow.clone());
         }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    if try_cell && let Some(shadow) = map.get(&(cell, WINDOW)) {
+        note(shadow);
+        return Some(shadow.clone());
+    }
     let (start, len) = if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))

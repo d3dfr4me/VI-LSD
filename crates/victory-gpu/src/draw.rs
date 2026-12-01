@@ -1295,10 +1295,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         if host.copied_tabled(index, frame) {
             return None;
         }
-        let view = host.mirror(index, heap.handle(index)?, true)?;
+        let handle = heap.handle(index)?;
+        let view = host.mirror(index, handle, true)?;
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
+        if crate::shadow::dedup_loose_on() {
+            host.ensure_shows(index, handle, &shadow.buffer);
+        }
         #[cfg(feature = "diagnostics")]
         if host.shows(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
@@ -4651,6 +4655,12 @@ impl State {
             return;
         };
         if let Some(view) = host.mirror(index, handle, true) {
+            if crate::shadow::dedup_loose_on()
+                && !crate::descriptor::host::is_texture_view(&view)
+                && let Some((shadow, _, _)) = crate::descriptor::host::buffer_copy(&view)
+            {
+                host.ensure_shows(index, handle, &shadow.buffer);
+            }
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
