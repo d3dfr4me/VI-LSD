@@ -419,6 +419,11 @@ pub(crate) struct LsdRamBreakdown {
     pub(crate) loose_unmap_pin: u64,
     pub(crate) loose_copied: u64,
     pub(crate) loose_mapped: u64,
+    pub(crate) loose_s05: u64,
+    pub(crate) loose_g09: u64,
+    pub(crate) loose_32b: u64,
+    pub(crate) loose_oth: u64,
+    pub(crate) loose_cover: u64,
     pub(crate) before_vec: u64,
     pub(crate) valloc_before: u64,
     pub(crate) valloc_chgonly: u64,
@@ -459,12 +464,22 @@ pub(crate) fn lsd_ram_breakdown() -> LsdRamBreakdown {
     {
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        out.loose_cover = cover(loose.keys().copied());
         for s in loose.values() {
             out.loose_cnt += 1;
             if s.mapped {
                 out.loose_bar += s.len;
             } else if s.card.is_none() && s.place.is_none() {
                 out.loose_sys += s.len;
+                if (0x0500_0000_00..0x0900_0000_00).contains(&s.start) {
+                    out.loose_s05 += s.len;
+                } else if (0x0900_0000_00..0x0a00_0000_00).contains(&s.start) {
+                    out.loose_g09 += s.len;
+                } else if s.start < 0x0100_0000_00 {
+                    out.loose_32b += s.len;
+                } else {
+                    out.loose_oth += s.len;
+                }
                 if s.len >= (1 << 20) {
                     out.loose_4m += s.len;
                 }
@@ -5462,7 +5477,7 @@ impl Shadow {
     /// and copy directly from Guest RAM -> D3D12 `UPLOAD` in `send::take()`.
     #[inline]
     pub(crate) fn direct_upload_eligible(&self) -> bool {
-        if !direct_no_back_on() || self.mapped || self.place.is_some() || self.window {
+        if self.mapped || self.place.is_some() || self.window {
             return false;
         }
         let Some(card) = &self.card else {
@@ -5475,6 +5490,14 @@ impl Shadow {
             || self.changes_only.load(Ordering::Relaxed)
             || self.landing.load(Ordering::Acquire)
         {
+            return false;
+        }
+        // Any lazy-staging card buffer (`VICTORY_LSD_LAZY_STAGING=1`) without shader writes
+        // can stream directly Guest RAM -> UPLOAD -> VRAM without ever committing `valloc_base`.
+        if card.valloc_base != 0 {
+            return true;
+        }
+        if !direct_no_back_on() {
             return false;
         }
         (wc_no_back() && self.len >= wc_no_back_min() && self.write_combined())
@@ -5552,6 +5575,11 @@ impl Shadow {
             card.size
         );
         card.last_dirty_ms.store(lazy_now_ms(), Ordering::Relaxed);
+        if card.skipped_staging.swap(false, Ordering::AcqRel) {
+            // Populate newly committed staging from Guest RAM so any subsequent
+            // CPU-side diff/merge sees real bytes rather than zero-filled pages.
+            crate::host::copy_mapped(self.data, self.start as *const u8, self.len as usize, false);
+        }
         card.valloc_committed.store(true, Ordering::Release);
         LAZY_STAGING_RECOMMITS.fetch_add(1, Ordering::Relaxed);
         LAZY_STAGING_COMMITTED_BYTES.fetch_add(card.size, Ordering::Relaxed);

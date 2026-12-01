@@ -273,10 +273,12 @@ impl Detached {
         &self.host
     }
 
-    /// Releases this list's dynamic descriptor slots once its GPU submission
-    /// has completed, without waiting for the full `bury_lag` allocator delay.
+    /// Releases this list's dynamic descriptor slots and submission-time step
+    /// metadata once its GPU submission has completed, without waiting for the
+    /// full `bury_lag` allocator delay.
     pub(crate) fn release_tables(&mut self) {
         self._state.tables_done();
+        self.host.release_steps();
     }
 }
 

@@ -520,7 +520,7 @@ fn sweep() {
                 .is_ok()
         {
             let b = crate::shadow::lsd_ram_breakdown();
-            let (sweep_b, sweep_tab, _sweep_slots) = crate::descriptor::lsd_sweep_loose_stats();
+            let (sweep_b, _sweep_tab, _sweep_slots) = crate::descriptor::lsd_sweep_loose_stats();
             let tex_stg = crate::texture::live_staging_bytes();
             let [pool_tex_mb, pool_stg_mb] = crate::pool::memory();
             let alive_lists = ALIVE[0].load(Ordering::Relaxed);
@@ -537,10 +537,11 @@ fn sweep() {
             let mib = |x: u64| x >> 20;
             tracing::info!(
                 target: "victory_gpu::host",
-                "[LSD-RAM-XRAY] dxgi(loc={}/{}MB nloc={}/{}MB) | loose(cnt={} sys={}MB bar={}MB unsized={}MB copied={}MB | pin: arc={}MB sweep={}MB[tab={}MB]) | pool(tex={}MB stg={}MB live_stg={}MB) | up(scr={}MB oth={}MB sp={}MB snd={}MB) | lists(alive={} fresh={} idle={} prel={}) | valloc(bef={}MB oth={}MB) ret={}",
+                "[LSD-RAM-XRAY] dxgi(loc={}/{}MB nloc={}/{}MB) | loose(cnt={} sys={}MB[s05={} g09={} 32b={} oth={}] bar={}MB cov={}MB unsized={}MB copied={}MB mapped={}MB | pin: arc={}MB com={}MB rec={}MB evict={}MB unmap={}MB sweep={}MB) | pool(tex={}MB stg={}MB live_stg={}MB) | up(scr={}MB oth={}MB sp={}MB snd={}MB) | lists(alive={} fresh={} idle={} prel={}) | valloc(bef={}MB oth={}MB) ret={}",
                 mib(loc_u), mib(loc_b), mib(nloc_u), mib(nloc_b),
-                b.loose_cnt, mib(b.loose_sys), mib(b.loose_bar), mib(b.loose_unsized), mib(b.loose_copied),
-                mib(b.loose_pin_arc), mib(sweep_b), mib(sweep_tab),
+                b.loose_cnt, mib(b.loose_sys), mib(b.loose_s05), mib(b.loose_g09), mib(b.loose_32b), mib(b.loose_oth),
+                mib(b.loose_bar), mib(b.loose_cover), mib(b.loose_unsized), mib(b.loose_copied), mib(b.loose_mapped),
+                mib(b.loose_pin_arc), mib(b.loose_pin_com), mib(b.loose_pin_recent), mib(b.loose_evictable), mib(b.loose_unmap_pin), mib(sweep_b),
                 pool_tex_mb, pool_stg_mb, mib(tex_stg),
                 mib(alive_scratch), mib(alive_other_up), mib(up_sp), mib(send_sp),
                 alive_lists, fresh_lists, idle_lists, preludes_alive,
@@ -7253,6 +7254,14 @@ impl HostList {
             drop(prelude);
             PRELUDES_ALIVE.fetch_sub(1, Ordering::Relaxed);
         }
+    }
+
+    /// Releases submission-time CPU step metadata (`Arc<Shadow>`, `Arc<Staging>`,
+    /// `aside::Coming`) once the GPU flight has completed, without waiting for
+    /// the full `bury_lag` allocator delay.
+    pub(crate) fn release_steps(&self) {
+        *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.deferred().copies.clear();
     }
 
     /// Only after the list's last submission finished (every one is waited
