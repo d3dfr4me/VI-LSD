@@ -957,13 +957,26 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
-/// Victory-LSD (`VICTORY_LSD_SMART_BARRIERS=1`): whether smart UAV barrier
-/// filtering and scoping is enabled.
+/// Victory-LSD (`VICTORY_LSD_SMART_BARRIERS=0|1|2`):
+/// - `0`: off (always global NULL UAV barrier)
+/// - `1`: full (skip pure read->read; keep RAW/WAR/split barriers; scope BUF & TEX UAV barriers)
+/// - `2`: same skip rules as `1`, always emit global NULL UAV barrier (diagnostic)
+#[cfg(windows)]
+#[inline]
+pub(super) fn smart_barriers_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        std::env::var("VICTORY_LSD_SMART_BARRIERS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .unwrap_or(0)
+    })
+}
+
 #[cfg(windows)]
 #[inline]
 pub(super) fn smart_barriers_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_SMART_BARRIERS").is_some_and(|v| v == "1"))
+    smart_barriers_mode() != 0
 }
 
 /// Victory-LSD barrier telemetry: [buf_skipped, buf_emitted, grp_skipped, grp_scoped, grp_global].
@@ -1058,9 +1071,11 @@ pub(super) fn plan_barrier_groups(count: u32, groups: *const u8) -> GroupBarrier
     if count == 0 {
         return GroupBarrierPlan::Skip;
     }
-    if !smart_barriers_on() || groups.is_null() {
+    let mode = smart_barriers_mode();
+    if mode == 0 || groups.is_null() {
         return GroupBarrierPlan::Global;
     }
+    let force_global = mode == 2;
     use windows::core::Interface;
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_BARRIER_GROUP, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
@@ -1069,8 +1084,6 @@ pub(super) fn plan_barrier_groups(count: u32, groups: *const u8) -> GroupBarrier
     const READ_ONLY_ACCESS: u32 =
         0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x10000 | 0x8000_0000;
     const ACCESS_UAV: u32 = 0x10;
-    const ACCESS_COPY_DEST: u32 = 0x400;
-    const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
     // SAFETY: `groups` points to `count` valid `D3D12_BARRIER_GROUP` structs passed by the title.
     let slice = unsafe { std::slice::from_raw_parts(groups.cast::<D3D12_BARRIER_GROUP>(), count as usize) };
     let mut res = [0u64; 8];
@@ -1104,11 +1117,10 @@ pub(super) fn plan_barrier_groups(count: u32, groups: *const u8) -> GroupBarrier
                         let sync_a = b.SyncAfter.0 as u32;
                         let acc_b = b.AccessBefore.0 as u32;
                         let acc_a = b.AccessAfter.0 as u32;
-                        if sync_b != 0
-                            && sync_a != 0
-                            && acc_a != ACCESS_NO_ACCESS
-                            && (acc_b == 0 || (acc_b & !READ_ONLY_ACCESS) != 0)
-                        {
+                        // Keep RAW (write before), WAR (write after), and split release barriers.
+                        let write_b = acc_b == 0 || (acc_b & !READ_ONLY_ACCESS) != 0;
+                        let write_a = acc_a == 0 || (acc_a & !READ_ONLY_ACCESS) != 0;
+                        if (sync_b != 0 && write_b) || (sync_a != 0 && write_a) {
                             note_barrier_xray(0, sync_b, sync_a, acc_b, acc_a, false);
                             global = true;
                             break;
@@ -1123,17 +1135,14 @@ pub(super) fn plan_barrier_groups(count: u32, groups: *const u8) -> GroupBarrier
                         let sync_a = b.SyncAfter.0 as u32;
                         let acc_b = b.AccessBefore.0 as u32;
                         let acc_a = b.AccessAfter.0 as u32;
-                        // Buffer copies in Victory complete on CPU / card_before ahead of the list,
-                        // so pure COPY_DEST -> read transitions need no GPU UAV barrier.
-                        if sync_b != 0
-                            && sync_a != 0
-                            && acc_a != ACCESS_NO_ACCESS
-                            && acc_b != ACCESS_COPY_DEST
-                            && (acc_b == 0 || (acc_b & !READ_ONLY_ACCESS) != 0)
-                        {
+                        // Keep RAW (including COPY_DEST), WAR (->UAV/write), and split release barriers
+                        // as per-resource scoped UAV barriers.
+                        let write_b = acc_b == 0 || (acc_b & !READ_ONLY_ACCESS) != 0;
+                        let write_a = acc_a == 0 || (acc_a & !READ_ONLY_ACCESS) != 0;
+                        if (sync_b != 0 && write_b) || (sync_a != 0 && write_a) {
                             let raw = b.pResource.as_ref().map_or(0u64, |r| r.as_raw() as u64);
                             note_barrier_xray(2, sync_b, sync_a, acc_b, acc_a, raw != 0);
-                            if !push_res(raw) {
+                            if force_global || !push_res(raw) {
                                 global = true;
                                 break;
                             }
@@ -1148,14 +1157,16 @@ pub(super) fn plan_barrier_groups(count: u32, groups: *const u8) -> GroupBarrier
                         let sync_a = b.SyncAfter.0 as u32;
                         let acc_b = b.AccessBefore.0 as u32;
                         let acc_a = b.AccessAfter.0 as u32;
-                        if sync_b != 0
-                            && sync_a != 0
-                            && acc_a != ACCESS_NO_ACCESS
-                            && (acc_b == 0 || (acc_b & ACCESS_UAV) != 0)
-                        {
+                        let write_b = acc_b == 0 || (acc_b & !READ_ONLY_ACCESS) != 0;
+                        let write_a = acc_a == 0 || (acc_a & !READ_ONLY_ACCESS) != 0;
+                        if (sync_b != 0 && write_b) || (sync_a != 0 && write_a) {
                             let raw = b.pResource.as_ref().map_or(0u64, |r| r.as_raw() as u64);
-                            note_barrier_xray(1, sync_b, sync_a, acc_b, acc_a, raw != 0);
-                            if !push_res(raw) {
+                            // Only emit a scoped UAV_BARRIER when the texture is known UAV-capable
+                            // (UAV in AccessBefore or AccessAfter); passing a non-UAV RT/DSV texture
+                            // to a named UAV_BARRIER fails Close() with E_INVALIDARG (0x80070057).
+                            let is_uav = (acc_b & ACCESS_UAV) != 0 || (acc_a & ACCESS_UAV) != 0;
+                            note_barrier_xray(1, sync_b, sync_a, acc_b, acc_a, raw != 0 && is_uav);
+                            if force_global || !is_uav || !push_res(raw) {
                                 global = true;
                                 break;
                             }
