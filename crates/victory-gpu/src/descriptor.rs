@@ -1634,6 +1634,47 @@ pub(crate) fn evictable_slots(
     )
 }
 
+/// Victory-LSD (`VICTORY_LSD_UNMAP_EVICT=1`): like [`evictable_slots`], but for
+/// textures whose guest physical pages were *explicitly unmapped* by RAGE.
+/// Because the backing guest memory is gone, bindless (`indexed`) title slots
+/// can be safely reset to null without needing `VICTORY_SAMPLED_MARKS=1`.
+/// Dynamic slots (in-flight lists) and slots read by a table after `cutoff`
+/// are still never evicted.
+#[cfg(windows)]
+#[allow(clippy::type_complexity)]
+pub(crate) fn evictable_unmapped_slots(
+    raws: &std::collections::HashMap<usize, usize>,
+    frame: u64,
+    cutoff: u64,
+) -> std::collections::HashMap<usize, Vec<(usize, u32, bool)>> {
+    let set: std::collections::HashSet<usize> = raws.keys().copied().collect();
+    let mut by_texture: std::collections::HashMap<usize, Vec<(usize, u32, bool)>> = std::collections::HashMap::new();
+    let mut other = std::collections::HashSet::new();
+    let mut seen = std::collections::HashSet::new();
+    let mark_indexed = crate::sampled::evict_on();
+    {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        for &(_, _, at) in heaps.iter() {
+            // SAFETY: a registered heap, live while the lock is held.
+            let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+                continue;
+            };
+            for (index, raw, ok, lately, indexed) in host.slots_showing(&set, frame, cutoff) {
+                if lately {
+                    seen.insert(raw);
+                }
+                if ok || indexed {
+                    by_texture.entry(raw).or_default().push((at, index, indexed && mark_indexed));
+                } else {
+                    other.insert(raw);
+                }
+            }
+        }
+    }
+    by_texture.retain(|raw, _| !seen.contains(raw) && !other.contains(raw));
+    by_texture.into_iter().filter_map(|(raw, slots)| Some((*raws.get(&raw)?, slots))).collect()
+}
+
 /// Puts the slots of title texture `resource` back to waiting for its host
 /// copy ([`evictable_slots`]): null now, made again when the texture is
 /// ([`make_waiting`]) or after the draw that reads them through a table.

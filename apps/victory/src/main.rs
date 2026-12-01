@@ -288,6 +288,9 @@ enum Command {
         /// Only the pipelines earlier runs drew with.
         #[arg(long)]
         used: bool,
+        /// Also store the early/slow pipelines into host-pipelines.bin.
+        #[arg(long)]
+        library: bool,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
@@ -480,7 +483,13 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, library, these } => {
+            warm::run(jobs, limit, again, used, these)?;
+            if library {
+                warm::into_library(jobs)?;
+            }
+            Ok(())
+        }
         #[cfg(windows)]
         Command::Preload { paths, jobs } => {
             // The launcher and the F1 menu's restart pass it as a switch.

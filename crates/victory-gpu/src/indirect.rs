@@ -36,7 +36,7 @@
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::s;
+use windows::core::{Interface, s};
 
 use crate::host::{HostList, host, transition};
 
@@ -532,9 +532,24 @@ fn record_clamp_as(
         ),
     ];
     let skip = usize::from(!waits);
+    static SMART_BARRIERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let smart = *SMART_BARRIERS.get_or_init(|| std::env::var_os("VICTORY_LSD_SMART_BARRIERS").is_some_and(|v| v == "1"));
+    let skip_second = usize::from(!waits || smart);
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
-        l.ResourceBarrier(&first[skip..]);
+        if waits && smart {
+            let mut scoped = Vec::with_capacity(3);
+            scoped.push(uav_barrier_for(src));
+            if let Some((cbuf, _)) = count
+                && cbuf.as_raw() != src.as_raw()
+            {
+                scoped.push(uav_barrier_for(cbuf));
+            }
+            scoped.push(transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            l.ResourceBarrier(&scoped);
+        } else {
+            l.ResourceBarrier(&first[skip..]);
+        }
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
@@ -545,7 +560,7 @@ fn record_clamp_as(
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        l.ResourceBarrier(&second[skip..]);
+        l.ResourceBarrier(&second[skip_second..]);
     }
     true
 }
@@ -589,6 +604,8 @@ pub(crate) fn open_batch(
     // A source there is none of is the first again, which no job names.
     let mut ids = [0u64; batch::SOURCES];
     let mut sources = [gpu(source.1)?; batch::SOURCES];
+    let mut src_res: Vec<&ID3D12Resource> = Vec::with_capacity(batch::SOURCES);
+    src_res.push(source.1);
     ids[0] = source.0;
     let others = recent.iter().filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
     for (i, (id, buffer)) in others.enumerate() {
@@ -597,11 +614,14 @@ pub(crate) fn open_batch(
             // copies draws read (`Shadow::refresh`).
             list.keep(buffer);
             (ids[i + 1], sources[i + 1]) = (*id, at);
+            if !src_res.iter().any(|r| r.as_raw() == buffer.as_raw()) {
+                src_res.push(buffer);
+            }
         }
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+    batch::record(c, &list.list, (&dst, before), budget, sources, &src_res, jobs);
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
@@ -621,6 +641,20 @@ fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
                 pResource: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    }
+}
+
+/// Resource-scoped UAV barrier (caller keeps `resource` alive through `ResourceBarrier`).
+unsafe fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed pointer; caller keeps `resource` alive past `ResourceBarrier`.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
             }),
         },
     }

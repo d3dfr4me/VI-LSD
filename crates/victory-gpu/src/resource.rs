@@ -2517,27 +2517,43 @@ pub(crate) fn let_go_idle() {
 /// whose backing guest streaming pages were unmapped by `XMemMapPhysicalPages(..., null)`,
 /// freeing VRAM before it spills into Shared RAM and pagefile.
 #[cfg(windows)]
+static HAS_UNMAP_RETRY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(windows)]
+pub(crate) fn has_unmap_retry() -> bool {
+    HAS_UNMAP_RETRY.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(windows)]
 pub(crate) fn let_go_unmapped(ranges: &[(u64, u64)]) -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let candidates: Vec<(u64, usize)> = {
+    static RETRY: std::sync::Mutex<Vec<(u64, usize)>> = std::sync::Mutex::new(Vec::new());
+    let mut candidates: Vec<(u64, usize)> = if HAS_UNMAP_RETRY.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        let mut retry = RETRY.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *retry)
+    } else {
+        Vec::new()
+    };
+    if !ranges.is_empty() {
         let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
         for &(start, end) in ranges {
             for (&(va, _), &at) in map.range((start, [0u32; 14])..(end, [0u32; 14])) {
-                out.push((va, at));
+                candidates.push((va, at));
             }
         }
-        out
-    };
+    }
     if candidates.is_empty() {
         return (0, 0);
     }
+    candidates.sort_unstable();
+    candidates.dedup();
     crate::lsd_xray::add_unmap_diag(6, candidates.len() as u64);
     let all = textures();
     let mut went = 0u64;
     let mut bytes = 0u64;
     let mut raws = std::collections::HashMap::new();
+    let mut deferred: Vec<(u64, usize)> = Vec::new();
     for (va, at) in candidates {
         if !all.contains(&at) {
             continue;
@@ -2549,11 +2565,15 @@ pub(crate) fn let_go_unmapped(ranges: &[(u64, u64)]) -> (u64, u64) {
         // SAFETY: `all` holds `TEXTURES` lock; `at` is alive.
         let r = unsafe { &*(at as *const Resource) };
         let used = r.host.used.load(Relaxed);
-        if used == 0
-            || !fills(&r.desc)
-            || !crate::host::long_ago(used, 0, IDLE_FRAMES)
-            || crate::texture::host_wrote(at)
-        {
+        if used == 0 || !fills(&r.desc) || crate::texture::host_wrote(at) {
+            crate::lsd_xray::add_unmap_diag(8, 1);
+            continue;
+        }
+        if !crate::host::long_ago(used, 0, IDLE_FRAMES) {
+            // Recently drawn right before RAGE unmapped it: retry on the next 100 ms tick.
+            if deferred.len() < 4096 {
+                deferred.push((va, at));
+            }
             crate::lsd_xray::add_unmap_diag(8, 1);
             continue;
         }
@@ -2578,45 +2598,91 @@ pub(crate) fn let_go_unmapped(ranges: &[(u64, u64)]) -> (u64, u64) {
                 raws.insert(windows::core::Interface::as_raw(&host.texture) as usize, at);
             }
         } else {
+            if deferred.len() < 4096 {
+                deferred.push((va, at));
+            }
             crate::lsd_xray::add_unmap_diag(9, 1);
         }
     }
+    drop(all);
     if !raws.is_empty() {
-        let frame = crate::frame::current();
-        let cutoff = frame.saturating_sub(IDLE_FRAMES);
-        let (slots, _, _, _) = crate::descriptor::evictable_slots(&raws, frame, cutoff);
-        for (at, slot_list) in slots {
-            // SAFETY: `all` holds `TEXTURES` lock; `at` is alive.
-            let r = unsafe { &*(at as *const Resource) };
-            let reset = crate::descriptor::evict_slots(at, &slot_list);
-            SLOT_EVICT[2].fetch_add(reset, Relaxed);
-            let gone = {
-                let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
-                let ok = made.as_ref().is_some_and(|(host, _)| {
-                    crate::host::long_ago(r.host.used.load(Relaxed), 0, IDLE_FRAMES)
-                        && std::sync::Arc::strong_count(host) == 1
-                });
-                if ok {
-                    crate::texture::unstage(at as This);
-                    r.host.wanted.store(u32::MAX, Relaxed);
-                    r.host.used.store(0, Relaxed);
-                    r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
-                    made.take()
-                } else {
-                    None
+        // Batch bindless slot-heap scans (`HostHeap::slots_showing` iterates up to 1M slots)
+        // to at most once every 2 seconds so the 100 ms unmap drain stays sub-millisecond.
+        static PENDING_RAWS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+            std::sync::OnceLock::new();
+        static LAST_SLOT_SCAN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let now_ms = crate::host::now_ms();
+        let batch = {
+            let mut pending = PENDING_RAWS
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if pending.len() < 16_384 {
+                pending.extend(raws);
+            }
+            let last = LAST_SLOT_SCAN_MS.load(Relaxed);
+            if now_ms >= last + 2000
+                && LAST_SLOT_SCAN_MS
+                    .compare_exchange(last, now_ms, Relaxed, Relaxed)
+                    .is_ok()
+            {
+                std::mem::take(&mut *pending)
+            } else {
+                std::collections::HashMap::new()
+            }
+        };
+        if !batch.is_empty() {
+            let frame = crate::frame::current();
+            let cutoff = frame.saturating_sub(IDLE_FRAMES);
+            let slots = crate::descriptor::evictable_unmapped_slots(&batch, frame, cutoff);
+            if !slots.is_empty() {
+                let mut evicted_ats = Vec::with_capacity(slots.len());
+                for (at, slot_list) in slots {
+                    let reset = crate::descriptor::evict_slots(at, &slot_list);
+                    SLOT_EVICT[2].fetch_add(reset, Relaxed);
+                    evicted_ats.push(at);
                 }
-            };
-            if let Some((host, _)) = gone {
-                r.host.gone.store(true, Relaxed);
-                KINDS[2].fetch_add(1, Relaxed);
-                KINDS[3].fetch_add(host.bytes, Relaxed);
-                went += 1;
-                bytes += host.bytes;
-                crate::host::retire(host);
+                let all = textures();
+                for at in evicted_ats {
+                    if !all.contains(&at) {
+                        continue;
+                    }
+                    // SAFETY: `all` holds `TEXTURES` lock; `at` is alive.
+                    let r = unsafe { &*(at as *const Resource) };
+                    let gone = {
+                        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                        let ok = made.as_ref().is_some_and(|(host, _)| {
+                            crate::host::long_ago(r.host.used.load(Relaxed), 0, IDLE_FRAMES)
+                                && std::sync::Arc::strong_count(host) == 1
+                        });
+                        if ok {
+                            crate::texture::unstage(at as This);
+                            r.host.wanted.store(u32::MAX, Relaxed);
+                            r.host.used.store(0, Relaxed);
+                            r.host.slot_evicted.store(crate::host::moment().max(1), Relaxed);
+                            made.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((host, _)) = gone {
+                        r.host.gone.store(true, Relaxed);
+                        KINDS[2].fetch_add(1, Relaxed);
+                        KINDS[3].fetch_add(host.bytes, Relaxed);
+                        went += 1;
+                        bytes += host.bytes;
+                        crate::host::retire(host);
+                    }
+                }
             }
         }
     }
-    drop(all);
+    if !deferred.is_empty() {
+        let mut retry = RETRY.lock().unwrap_or_else(|e| e.into_inner());
+        let room = 4096usize.saturating_sub(retry.len());
+        retry.extend(deferred.into_iter().take(room));
+        HAS_UNMAP_RETRY.store(true, std::sync::atomic::Ordering::Release);
+    }
     (went, bytes)
 }
 

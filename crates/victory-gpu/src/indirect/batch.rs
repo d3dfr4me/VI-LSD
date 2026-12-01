@@ -14,7 +14,7 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{Clamp, uav_barrier};
+use super::{Clamp, uav_barrier, uav_barrier_for};
 use crate::host::transition;
 
 /// The jobs of one pass.
@@ -267,6 +267,7 @@ pub(super) fn record(
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
     budget: u64,
     sources: [u64; SOURCES],
+    src_res: &[&ID3D12Resource],
     jobs: u64,
 ) {
     let after = transition(
@@ -274,13 +275,26 @@ pub(super) fn record(
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     );
+    static SMART_BARRIERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let smart = *SMART_BARRIERS.get_or_init(|| {
+        std::env::var_os("VICTORY_LSD_SMART_BARRIERS").is_some_and(|v| v == "1")
+    });
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        l.ResourceBarrier(&[
-            uav_barrier(),
-            transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
+        if smart && !src_res.is_empty() {
+            let mut barriers = Vec::with_capacity(src_res.len() + 1);
+            for r in src_res {
+                barriers.push(uav_barrier_for(r));
+            }
+            barriers.push(transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            l.ResourceBarrier(&barriers);
+        } else {
+            l.ResourceBarrier(&[
+                uav_barrier(),
+                transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
+        }
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {

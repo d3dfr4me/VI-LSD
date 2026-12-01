@@ -3939,15 +3939,20 @@ impl State {
             }
         }
         // SAFETY: an open list with everything set.
-        unsafe { list.list.Dispatch(x, y, z) };
+        {
+            let _xray = crate::host::gpu_xray::scope(&list.list, crate::host::gpu_xray::Kind::RageCompute, || p.name.clone());
+            unsafe { list.list.Dispatch(x, y, z) };
+        }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
-            && self.ambient(list, p, role)
         {
-            self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+            let _xray = crate::host::gpu_xray::scope(&list.list, crate::host::gpu_xray::Kind::AmbientGi, String::new);
+            if self.ambient(list, p, role) {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
         }
     }
 
@@ -4536,7 +4541,14 @@ impl State {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
                     // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    {
+                        let _xray = crate::host::gpu_xray::scope(&list.list, crate::host::gpu_xray::Kind::RageMesh, || {
+                            crate::pipeline::host_pipeline(self.pipeline as This)
+                                .map(|p| p.name.clone())
+                                .unwrap_or_default()
+                        });
+                        unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    }
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -5016,10 +5028,17 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            {
+                let _xray = crate::host::gpu_xray::scope(&list.list, crate::host::gpu_xray::Kind::RageGfx, || {
+                    crate::pipeline::host_pipeline(self.pipeline as This)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_default()
+                });
+                unsafe {
+                    list.list
+                        .DrawInstanced(count, instances, from, first_instance)
+                };
+            }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -5202,10 +5221,17 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            {
+                let _xray = crate::host::gpu_xray::scope(&list.list, crate::host::gpu_xray::Kind::RageGfx, || {
+                    crate::pipeline::host_pipeline(self.pipeline as This)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_default()
+                });
+                unsafe {
+                    list.list
+                        .DrawIndexedInstanced(indices, instances, first, base, first_instance)
+                };
+            }
             self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -5282,7 +5308,10 @@ impl State {
         self.batch = None;
         // What is held back runs before the new batch's pass.
         unsettle_indirect(list);
-        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+        let (mut table, scratch) = {
+            let _xray = crate::host::gpu_xray::scope(&list.list, crate::host::gpu_xray::Kind::IndirectClamp, String::new);
+            crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?
+        };
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
@@ -5451,10 +5480,13 @@ impl State {
                 let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 // More than the record asked for: a window clamped ahead,
                 // whose unfilled slots must not spend the list's budget.
-                let bounded = if windowed && records > 1 {
-                    crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
-                } else {
-                    crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
+                let bounded = {
+                    let _xray = crate::host::gpu_xray::scope(&list.list, crate::host::gpu_xray::Kind::IndirectClamp, String::new);
+                    if windowed && records > 1 {
+                        crate::indirect::bound_ahead(list, (&args.buffer, offset), (kind, step, records))
+                    } else {
+                        crate::indirect::bound(list, (&args.buffer, offset), count_arg, (kind, step, records))
+                    }
                 };
                 let Some(bounded) = bounded else {
                     self.window = None;
@@ -5548,6 +5580,7 @@ impl State {
                     Some(merge::Held {
                         signature: ID3D12CommandSignature::clone(signature),
                         buffer: bounded.clone(),
+                        xray_name: crate::host::gpu_xray::sampling().then(|| p.name.clone()),
                     }),
                 ));
                 list.hold_indirect();
@@ -5557,16 +5590,19 @@ impl State {
                 }
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
-                unsafe {
-                    list.list.ExecuteIndirect(
-                        signature,
-                        max,
-                        &bounded,
-                        at,
-                        counter.as_ref().map(|(s, _)| &s.buffer),
-                        counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                    )
-                };
+                {
+                    let _xray = crate::host::gpu_xray::scope(&list.list, crate::host::gpu_xray::Kind::RageIndirect, || p.name.clone());
+                    unsafe {
+                        list.list.ExecuteIndirect(
+                            signature,
+                            max,
+                            &bounded,
+                            at,
+                            counter.as_ref().map(|(s, _)| &s.buffer),
+                            counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
+                        )
+                    };
+                }
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }
@@ -5594,6 +5630,7 @@ impl State {
             && crate::ambient::on()
         {
             unsettle_indirect(list);
+            let _xray = crate::host::gpu_xray::scope(&list.list, crate::host::gpu_xray::Kind::AmbientGi, String::new);
             if self.ambient(list, p, role) {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;

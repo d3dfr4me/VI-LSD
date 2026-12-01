@@ -466,7 +466,9 @@ fn sweep() {
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
-    if crate::lsd_xray::unmap_evict_on() && crate::lsd_xray::has_unmapped() {
+    if crate::lsd_xray::unmap_evict_on()
+        && (crate::lsd_xray::has_unmapped() || crate::resource::has_unmap_retry())
+    {
         static LAST_UNMAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let last_u = LAST_UNMAP.load(Ordering::Relaxed);
         if now >= last_u + 100
@@ -475,9 +477,9 @@ fn sweep() {
                 .is_ok()
         {
             let ranges = crate::lsd_xray::drain_unmapped();
-            if !ranges.is_empty() {
-                let (sc, sb) = crate::shadow::let_go_unmapped(&ranges);
-                let (tc, tb) = crate::resource::let_go_unmapped(&ranges);
+            let (sc, sb) = if ranges.is_empty() { (0, 0) } else { crate::shadow::let_go_unmapped(&ranges) };
+            let (tc, tb) = crate::resource::let_go_unmapped(&ranges);
+            if sc > 0 || tc > 0 || !ranges.is_empty() {
                 crate::lsd_xray::record_unmap_evict(sc, sb, tc, tb);
             }
         }
@@ -4426,6 +4428,7 @@ mod card_steps;
 pub(crate) mod indirects;
 mod font;
 mod menu;
+pub(crate) mod gpu_xray;
 mod panel;
 mod place;
 mod send;
@@ -5066,6 +5069,7 @@ impl Host {
                     // Every copy first, then one barrier call, then every
                     // pass: a wait between each copy and its pass had the
                     // card do them one after the other.
+                    let _xray_up = gpu_xray::scope(list, gpu_xray::Kind::CardUpload, String::new);
                     let mut sent = Vec::new();
                     let mut transitioned = Vec::new();
                     if let Some(own) = &own {
@@ -5102,6 +5106,8 @@ impl Host {
                     if !sent.is_empty() {
                         list.ResourceBarrier(&sent);
                     }
+                    drop(_xray_up);
+                    let _xray_hash = gpu_xray::scope(list, gpu_xray::Kind::CardHash, String::new);
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -5140,6 +5146,7 @@ impl Host {
                             card_pass(list, &run, size as u32, 0, 0);
                         }
                     }
+                    drop(_xray_hash);
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                     Ok(())
@@ -5222,6 +5229,7 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    let _xray_cmp = gpu_xray::scope(list, gpu_xray::Kind::CardCompare, String::new);
                     // What the submission's shaders wrote, first.
                     // Victory-LSD (`VICTORY_LSD_SMART_BARRIERS=1`): scope UAV barriers
                     // to the exact `shadow.buffer` resources we are about to compare
@@ -5277,6 +5285,7 @@ impl Host {
                         card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
+                    drop(_xray_cmp);
                     list.Close()?;
                     list.cast()
                 })()
@@ -5519,9 +5528,15 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
+                let _xray_fetch = if copy_queue.is_none() {
+                    gpu_xray::scope(&list, gpu_xray::Kind::CardFetch, String::new)
+                } else {
+                    None
+                };
                 for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
                     list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
                 }
+                drop(_xray_fetch);
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
                 let _fetching = crate::timeline::span("landing: fetching pieces");
@@ -7565,14 +7580,17 @@ impl HostList {
             })
             .collect();
         drop(twins);
-        for (depth, twin, copy) in &written {
-            if *copy {
-                self.twin_copy(depth, twin, false);
+        if !written.is_empty() {
+            let _xray_twin = gpu_xray::scope(&self.list, gpu_xray::Kind::DepthTwin, String::new);
+            for (depth, twin, copy) in &written {
+                if *copy {
+                    self.twin_copy(depth, twin, false);
+                }
+                // Nothing of the title's is recorded after this: the pass may
+                // leave its own pipeline and target set.
+                self.pass_plane(depth, twin);
+                self.settle(depth, SHADER_RESOURCE);
             }
-            // Nothing of the title's is recorded after this: the pass may
-            // leave its own pipeline and target set.
-            self.pass_plane(depth, twin);
-            self.settle(depth, SHADER_RESOURCE);
         }
     }
 
@@ -7738,6 +7756,7 @@ impl HostList {
         let recorded = unsafe {
             (if fresh { Ok(()) } else { allocator.Reset() }).and_then(|()| {
                 list.Reset(allocator, None)?;
+                let _xray_pre = gpu_xray::scope(list, gpu_xray::Kind::Prelude, String::new);
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
                 }
@@ -7753,6 +7772,7 @@ impl HostList {
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
                 }
+                drop(_xray_pre);
                 list.Close()
             })
         };
@@ -10849,6 +10869,7 @@ impl Host {
             } else {
                 false
             };
+            let _xray_pres = gpu_xray::scope(list, gpu_xray::Kind::PresentBlit, String::new);
             if !composed {
                 let mut pre = Vec::with_capacity(2);
                 if state != D3D12_RESOURCE_STATE_COPY_SOURCE {
@@ -10929,6 +10950,7 @@ impl Host {
                 (texture, state_u32),
                 composed && overlay.is_some(),
             );
+            drop(_xray_pres);
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -10981,6 +11003,7 @@ impl Host {
             p.panel.frame(p.meter.line_due());
             p.menu.frame();
             p.meter.frame(p.hwnd);
+            gpu_xray::on_present(self, frame);
             showing.end();
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));

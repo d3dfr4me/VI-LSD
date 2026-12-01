@@ -208,11 +208,15 @@ pub(crate) fn verdict(run: Option<&Run>, call: &Call) -> Verdict {
 pub(crate) struct Held {
     pub(crate) signature: ID3D12CommandSignature,
     pub(crate) buffer: ID3D12Resource,
+    pub(crate) xray_name: Option<String>,
 }
 
 impl Held {
     /// Records the execution of `run`.
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList, run: &Run) {
+        let _xray = crate::host::gpu_xray::scope(list, crate::host::gpu_xray::Kind::RageIndirect, || {
+            self.xray_name.clone().unwrap_or_default()
+        });
         // SAFETY: an open list with the run's binding set (nothing was
         // recorded since: everything that records records this first); the
         // run's records are in `buffer`, which `self` holds; the signature

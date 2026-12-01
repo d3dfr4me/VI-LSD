@@ -1672,6 +1672,13 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         }
         ok &= change(&mut physical, ops);
     }
+    if victory_gpu::lsd_xray::unmap_evict_on() {
+        for &(to, page) in wanted {
+            if page == 0 {
+                victory_gpu::lsd_xray::push_unmapped(to as u64, PAGE as u64);
+            }
+        }
+    }
     ok
 }
 

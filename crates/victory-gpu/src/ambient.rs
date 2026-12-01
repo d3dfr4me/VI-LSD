@@ -206,10 +206,40 @@ fn shade() -> [f32; 2] {
     })
 }
 
+/// `VICTORY_LSD_AMBIENT=1`: Victory-LSD hybrid hemisphere + soft-knee bounce GI.
+/// Eliminates window-brightness pumping (Reinhard soft-knee + sky cell separation),
+/// adds a room-tinted 3D hemisphere floor for dark interiors (prison/houses), and
+/// shrinks the diffuse gather grid from 64x36 (2304 cells) to 16x9 (144 cells)
+/// with 8-tap soft contact AO for ~16-32x lower GPU gather cost.
+fn lsd_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_AMBIENT").is_some_and(|v| v == "1"))
+}
+
+/// Minimum indoor ambient floor in linear R9G9B9E5 irradiance (`VICTORY_LSD_AMBIENT_FLOOR`,
+/// default `0.10`, clamped to `0.0..=0.5`). Modulated by hemisphere normal and contact AO.
+fn lsd_floor() -> f32 {
+    static FLOOR: OnceLock<f32> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_LSD_AMBIENT_FLOOR")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map_or(0.10, |v| v.clamp(0.0, 0.5))
+    })
+}
+
 const SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2)"
+#ifdef LSD
+#define CX 16
+#define CY 9
+#define CELL_TG_Y 3
+#else
 #define CX 64
 #define CY 36
+#define CELL_TG_Y 4
+#endif
 #define CELLS (CX * CY)
 #define PX 160
 #define PY 90
@@ -239,7 +269,7 @@ float3 seen(int2 p, float2 size) {
 #ifdef KEEP
 RWTexture2D<float3> radiance : register(u0);
 [RootSignature(RS)]
-[numthreads(8, 4, 1)]
+[numthreads(8, CELL_TG_Y, 1)]
 void keep(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     radiance.GetDimensions(w, h);
@@ -248,32 +278,115 @@ void keep(uint3 at : SV_DispatchThreadID) {
         uint2 p = uint2((float2(at.xy) + (float2(x, y) + 0.5) / 5.0) * float2(w, h) / float2(CX, CY));
         float3 c = max(radiance[p], 0.0);
         c = any(isnan(c)) || any(isinf(c)) ? 0.0 : c;
-        // Lamps and glints count, but not for everything.
+        // Lamps and glints count, but not for everything. Preserve full HDR
+        // range so outdoor shadows stay bright under daylight auto-exposure.
         c /= max(1.0, dot(c, LUMA) / 20.0);
         // Not the stand-in's own light, reflected (`once`).
         float4 share = cells[SHARES + (at.y * CX + at.x) * 25 + y * 5 + x];
         sum += once > 0.0 && share.y > 0.0 ? c * saturate(share.x) : c;
     }
+#ifdef LSD
+    // Per-cell temporal EMA (0.25) to eliminate coarse 16x9 block shimmer on fast pans.
+    uint idx = at.y * CX + at.x;
+    float4 prev = cells[idx];
+    float3 now_cell = sum / 25.0;
+    cells[idx] = float4(prev.a > 0.0 ? lerp(prev.rgb, now_cell, 0.25) : now_cell, 1.0);
+#else
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
+#endif
 }
 [RootSignature(RS)]
 [numthreads(1, 1, 1)]
 void mean() {
+#ifdef LSD
+    // Estimate outdoor factor (0 = indoors, 1 = outdoors) from previous frame's
+    // place() cell distances: indoors has mostly close walls (< 25m) even with
+    // 1-2 windows; outdoors has >28% far world (> 35m) or >14% open sky.
+    float far_cells = 0;
+    float sky_cells = 0;
+    uint hist[16];
+    [unroll] for (uint b = 0; b < 16; b++) hist[b] = 0;
+    for (uint i = 0; i < CELLS; i++) {
+        float l = max(dot(cells[i].rgb, LUMA), 1e-4);
+        int bin = clamp(int((log2(l) + 12.0) * (16.0 / 17.0)), 0, 15);
+        hist[bin]++;
+        float z = cells[CELLS + 1 + i].z;
+        if (z >= 35.0) far_cells += 1.0;
+        if (z >= 500.0) sky_cells += 1.0;
+    }
+    float far_frac = far_cells / float(CELLS);
+    float sky_frac = sky_cells / float(CELLS);
+    float out_now = saturate(max((far_frac - 0.26) / 0.22, (sky_frac - 0.14) / 0.14));
+
+    // 60th-percentile trimmed mean for indoors (completely drops bright windows);
+    // full HDR arithmetic mean for outdoors (preserves bright sky + sunlit bounce).
+    uint acc = 0;
+    uint p60_bin = 15;
+    uint target = (CELLS * 60) / 100;
+    for (uint b2 = 0; b2 < 16; b2++) {
+        acc += hist[b2];
+        if (acc >= target) {
+            p60_bin = b2;
+            break;
+        }
+    }
+    float cutoff = exp2(float(p60_bin + 1) * (17.0 / 16.0) - 12.0);
+    float3 sum_trim = 0;
+    float n_trim = 0;
+    float3 sum_all = 0;
+    for (uint j = 0; j < CELLS; j++) {
+        float3 rgb = cells[j].rgb;
+        sum_all += rgb;
+        if (dot(rgb, LUMA) <= cutoff) {
+            sum_trim += rgb;
+            n_trim += 1.0;
+        }
+    }
+    float3 indoor_now = n_trim >= 4.0 ? (sum_trim / n_trim) : (sum_all / CELLS);
+    float3 outdoor_now = sum_all / CELLS;
+    float4 was = cells[CELLS];
+    float out_was = was.a > 0.0 ? saturate(was.a - 1.0) : out_now;
+    // Asymmetric sticky outdoor EMA: rises quickly (0.12) when seeing sky/horizon,
+    // decays slowly (0.008) so looking down at a shaded street/wall outdoors never
+    // collapses back into indoor darkness.
+    float out_rate = out_now >= out_was ? 0.12 : 0.008;
+    float outdoor = lerp(out_was, out_now, out_rate);
+    float3 now = lerp(indoor_now, outdoor_now, outdoor);
+    float rate = dot(now, LUMA) >= dot(was.rgb, LUMA) ? 0.05 : 0.02;
+    // Pack outdoor factor into .a as (1.0 + outdoor) so .a > 0 still marks initialized.
+    cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0 + outdoor);
+#else
     float3 sum = 0;
     for (uint i = 0; i < CELLS; i++) sum += cells[i].rgb;
     float4 was = cells[CELLS];
     float3 now = sum / CELLS;
     cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, follow) : now, 1.0);
+#endif
 }
 #endif
 
 #ifdef PLACE
 [RootSignature(RS)]
-[numthreads(8, 4, 1)]
+[numthreads(8, CELL_TG_Y, 1)]
 void place(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
+#ifdef LSD
+    // 2x2 sub-sample per cell; store full z^2 in .w (gather blends indoor cap vs full outdoor weight).
+    float3 p_sum = 0;
+    float non_sky = 0;
+    for (int sy = 0; sy < 2; sy++) for (int sx = 0; sx < 2; sx++) {
+        float3 sp = seen(int2((float2(at.xy) + (float2(sx, sy) + 0.5) * 0.5) * size / float2(CX, CY)), size);
+        if (sp.z < 500.0) {
+            p_sum += sp;
+            non_sky += 1.0;
+        }
+    }
+    float3 p = non_sky > 0.0 ? (p_sum / non_sky) : seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
+    cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
+#else
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
     cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
+#endif
 }
 #endif
 
@@ -286,12 +399,28 @@ void gather(uint3 at : SV_DispatchThreadID) {
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+#ifdef LSD
+    float4 room_state = cells[CELLS];
+    float outdoor = saturate(room_state.a - 1.0);
+    // Indoors: cap outlier window cells to 2.2x trimmed room luma and cap far area weight.
+    // Outdoors: full HDR sky + sunlit bounce (up to 20.0) with full solid-angle weight.
+    float indoor_cap = max(dot(room_state.rgb, LUMA), 0.02) * 2.2;
+    float max_cell_luma = lerp(indoor_cap, 20.0, outdoor);
+#endif
     for (uint i = 0; i < CELLS; i++) {
         float4 c = cells[CELLS + 1 + i];
         float3 L = cells[i].rgb;
         float3 d = c.xyz - p;
         float dd = dot(d, d);
+#ifdef LSD
+        float l_cell = dot(L, LUMA);
+        if (l_cell > max_cell_luma) L *= max_cell_luma / l_cell;
+        float w_in = c.z < 500.0 ? (min(c.w, 36.0) / (dd + r2)) : 0.04;
+        float w_out = c.w / (dd + r2);
+        float w = lerp(w_in, w_out, outdoor);
+#else
         float w = c.w / (dd + r2);
+#endif
         float3 dir = d / sqrt(dd + 0.25 * r2);
         whole += w;
         toward += w * dir;
@@ -378,7 +507,20 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     // for an even spread of directions, a little less for a smooth image.
     float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
     found = clamp(found, 0.1 * all, 3.0 * all);
+#ifdef LSD
+    // Apply LSD indoor/outdoor & window-cap logic to reflections too so indoor
+    // glass/floors near windows don't flash with un-capped bright sky bounce.
+    float4 room_state = cells[CELLS];
+    float outdoor = saturate(room_state.a - 1.0);
+    float3 room = room_state.rgb;
+    float room_luma = max(dot(room, LUMA), 0.02);
+    float max_refl = lerp(room_luma * 2.2, 20.0, outdoor);
+    float f_luma = dot(found, LUMA);
+    if (f_luma > max_refl) found *= max_refl / f_luma;
+    found = lerp(found, room, lerp(0.35, 0.20, outdoor)) * level;
+#else
     found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+#endif
     found = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
     float3 was = reflected[at.xy];
     was = any(isnan(was)) || any(isinf(was)) ? 0.0 : max(was, 0.0);
@@ -411,8 +553,23 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float3 c = seen(p, size);
     float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
     float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
-    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
-    float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
+    float dl = abs(l.z - c.z), dr = abs(r.z - c.z);
+    float du = abs(u.z - c.z), dd = abs(d.z - c.z);
+    float3 dx = dl < dr ? c - l : r - c;
+    float3 dy = du < dd ? c - u : d - c;
+#ifdef LSD
+    // Depth-discontinuity-aware 2-texel normal smoothing: cleaner hemisphere fill
+    // and 8-tap contact AO on stairs, cars, and foliage while keeping sharp edges.
+    float eps = 0.03 * c.z + 0.02;
+    if (dl < eps && dr < eps) {
+        float3 l2 = seen(p + int2(-2, 0), size), r2 = seen(p + int2(2, 0), size);
+        if (abs(l2.z - l.z) < eps && abs(r2.z - r.z) < eps) dx = 0.25 * (r2 - l2) + 0.25 * (r - l);
+    }
+    if (du < eps && dd < eps) {
+        float3 u2 = seen(p + int2(0, -2), size), d2 = seen(p + int2(0, 2), size);
+        if (abs(u2.z - u.z) < eps && abs(d2.z - d.z) < eps) dy = 0.25 * (d2 - u2) + 0.25 * (d - u);
+    }
+#endif
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
     if (dot(n, c) > 0.0) n = -n;
     // How open it is (as in beloooo's cd9f78ce).
@@ -421,7 +578,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
+#ifdef LSD
+        const int N = 8;
+#else
         const int N = 12;
+#endif
         for (int i = 0; i < N; i++) {
             float a = i * 2.399963 + noise * 6.2831853;
             float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
@@ -430,7 +591,13 @@ void raise(uint3 at : SV_DispatchThreadID) {
             float over = dot(v, n) - 0.004 * c.z - 0.005;
             sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
         }
+#ifdef LSD
+        // Soft contact AO: grounds furniture/corners without crushing shadows to black.
+        float raw_open = saturate(1.0 - strength * 1.4 * sum / N);
+        open = lerp(0.45, 1.0, raw_open);
+#else
         open = saturate(1.0 - strength * 2.0 * sum / N);
+#endif
     }
     float3 found;
     if (constant > 0.0) {
@@ -457,9 +624,33 @@ void raise(uint3 at : SV_DispatchThreadID) {
         sum += w;
     }
     float3 all = float3(sr.w, sg.w, sb.w) / sum;
+#ifdef LSD
+    found = all + 1.1 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
+    found = clamp(found, 0.25 * all, 2.2 * all);
+    // 3D hemisphere shaping: indoors uses gentle warm/neutral shaping; outdoors uses
+    // stronger sky-blue top fill + warm sunlit ground bounce so shadows look natural.
+    float up = saturate(n.y * 0.5 + 0.5);
+    float4 room_state = cells[CELLS];
+    float3 room = room_state.rgb;
+    float outdoor = saturate(room_state.a - 1.0);
+    float3 hemi_in = lerp(float3(0.76, 0.72, 0.68), float3(1.06, 1.09, 1.14), up);
+    float3 hemi_out = lerp(float3(0.88, 0.80, 0.72), float3(1.15, 1.25, 1.42), up);
+    float3 hemi = lerp(hemi_in, hemi_out, outdoor);
+    // Indoors: lean more on stable temporal room memory (0.40); outdoors: follow sky/bounce (0.20).
+    found = lerp(found, room, lerp(0.40, 0.20, outdoor)) * level * hemi;
+    float room_luma = dot(room, LUMA);
+    float3 room_tint = room_luma > 1e-4 ? lerp(float3(1.0, 0.98, 0.95), room / room_luma, 0.4) : float3(1.0, 0.98, 0.95);
+    room_tint = clamp(room_tint, 0.65, 1.35);
+    // Indoors: guaranteed readable floor (`follow`, default 0.10);
+    // Outdoors: strong sky-dome shadow fill (`room_luma * 0.85`) so shadows never crush dark.
+    float floor_luma = max(follow, room_luma * lerp(0.30, 0.85, outdoor));
+    float3 min_ambient = floor_luma * room_tint * hemi;
+    found = max(found, min_ambient) * open;
+#else
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+#endif
     float3 was = unpack(light[p]);
     // Magenta/violet garbage the probes' memory held (green far under red and
     // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
@@ -516,9 +707,14 @@ unsafe impl Send for Pass {}
 unsafe impl Sync for Pass {}
 
 fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -> windows::core::Result<Pass> {
+    let lsd = lsd_on();
+    let lsd_def = if lsd { "#define LSD\n" } else { "" };
+    if lsd {
+        tracing::info!(floor = lsd_floor(), "Victory-LSD hybrid hemisphere GI enabled (VICTORY_LSD_AMBIENT=1, 16x9 cells, 8-tap AO)");
+    }
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
-        let code = crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
+        let code = crate::host::compile(&format!("{lsd_def}#define {part}\n{SOURCE}"), entry, s!("cs_5_1"))?;
         // SAFETY: the root signature is inside the shader; plain creations.
         unsafe {
             if root.is_none() {
@@ -719,13 +915,34 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     for (to, v) in words.iter_mut().zip(floats) {
         *to = v.to_bits();
     }
+    let lsd = lsd_on();
     words[6] = views.depth_size[0];
     words[7] = views.depth_size[1];
-    words[8] = 0.04f32.to_bits();
-    words[9] = 4.0f32.to_bits();
+    words[8] = if lsd { lsd_floor().to_bits() } else { 0.04f32.to_bits() };
+    words[9] = if lsd { 16.0f32.to_bits() } else { 4.0f32.to_bits() };
     words[10] = air().to_bits();
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     let l = &list.list;
+    // Dispatch dimensions for cells (16x9 with 8x3 TG in LSD mode vs 64x36 with 8x4 TG).
+    let (cell_gx, cell_gy) = if lsd { (2, 3) } else { (8, 9) };
+    // Per-(frame, list, depth_size) deduplication of place+gather in LSD mode so
+    // multiple Role::Miss dispatches (opaque + alpha) + Role::Resolve on the same
+    // command list do not recompute the exact same points buffer 2-3x per frame.
+    let need_gather = || -> bool {
+        if !lsd {
+            return true;
+        }
+        use windows::core::Interface;
+        static LAST_GATHER: AtomicU64 = AtomicU64::new(0);
+        let frame = crate::frame::current();
+        let list_id = (l.as_raw() as usize) as u64;
+        let key = frame
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ list_id.rotate_left(17)
+            ^ (u64::from(views.depth_size[0]) << 32)
+            ^ u64::from(views.depth_size[1]);
+        LAST_GATHER.swap(key, Ordering::Relaxed) != key
+    };
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
@@ -744,14 +961,14 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         };
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
+                run(&pass.keep, cell_gx, cell_gy, 1);
                 run(&pass.mean, 1, 1, 1);
                 KEPT.store(true, Ordering::Relaxed);
             }
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
-                if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
+                if constant == 0.0 && need_gather() {
+                    run(&pass.place, cell_gx, cell_gy, 1);
                     run(&pass.gather, 20, 45, 1);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
@@ -759,8 +976,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
-                run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
+                if need_gather() {
+                    run(&pass.place, cell_gx, cell_gy, 1);
+                    run(&pass.gather, 20, 45, 1);
+                }
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
         }
