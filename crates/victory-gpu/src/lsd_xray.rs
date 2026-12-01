@@ -644,6 +644,28 @@ pub(crate) fn overlaps_readback(start: u64, len: u64) -> bool {
     false
 }
 
+/// Returns `true` if the entire buffer `[start, start + len)` is covered by a
+/// registered CPU-readback range (`D3D12_HEAP_TYPE_READBACK` or `grcReadbackBuffer`).
+/// Dedicated readback buffers bypass `Card` VRAM and use cached L0 `shared_buffer`
+/// directly for zero-wait GPU->CPU DMA (no GPU compare shader or 2nd fetch round-trip).
+#[inline]
+pub(crate) fn covers_readback(start: u64, len: u64) -> bool {
+    if READBACK_COUNT.load(Ordering::Acquire) == 0 || len == 0 {
+        return false;
+    }
+    let end = start.saturating_add(len);
+    let r = readback_ranges().read().unwrap_or_else(|e| e.into_inner());
+    for &(s, e) in r.iter() {
+        if s > start {
+            break;
+        }
+        if e >= end {
+            return true;
+        }
+    }
+    false
+}
+
 #[inline]
 pub(crate) fn note_readback_decision(allowed: bool) {
     if allowed {

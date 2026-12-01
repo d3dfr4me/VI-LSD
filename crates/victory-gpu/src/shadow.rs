@@ -6678,7 +6678,11 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // instead of permanent D3D12 Shared GPU Memory so idle read-only buffers
         // can be `MEM_DECOMMIT`ted.
         let use_lazy = lazy_staging() && crate::host::send_own() && !send_changed();
-        let (buffer, data, card) = if let Some(on_card) = card_for(size) {
+        let is_direct_rb = crate::lsd_xray::exact_readback_on()
+            && crate::lsd_xray::covers_readback(key.0, len);
+        let (buffer, data, card) = if !is_direct_rb
+            && let Some(on_card) = card_for(size)
+        {
             crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
             if use_lazy {
                 tracing::info!(
