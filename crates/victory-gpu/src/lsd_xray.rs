@@ -246,7 +246,7 @@ fn gfx09_gens() -> &'static [std::sync::atomic::AtomicU32] {
     static TABLE: OnceLock<Box<[std::sync::atomic::AtomicU32]>> = OnceLock::new();
     TABLE.get_or_init(|| {
         // Initialize every 64 KiB page to 0 ("not yet proven Unlock/Unmap-managed"):
-        // persistently-mapped `gfx09` buffers (e.g. Scaleform UI 0x09047c0000/0x09048e0000)
+        // persistently-mapped or directly-written `gfx09` buffers (e.g. menu & Scaleform UI)
         // never call `Unlock`/`Unmap`, so they stay at 0 and remain on `watch.rs`.
         let mut v = Vec::with_capacity(GFX09_PAGES);
         for _ in 0..GFX09_PAGES {

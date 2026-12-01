@@ -6461,6 +6461,51 @@ impl Host {
             }
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
+            if crate::lsd_xray::on() && !batch.ranges.is_empty() {
+                static AO_STATS: [std::sync::atomic::AtomicU64; 15] = [const { std::sync::atomic::AtomicU64::new(0) }; 15];
+                static AO_LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                AO_STATS[0].fetch_add(1, Ordering::Relaxed);
+                AO_STATS[1].fetch_add(batch.ranges.len() as u64, Ordering::Relaxed);
+                for &(ra, rb) in &batch.ranges {
+                    let sz = (rb - ra) as u64;
+                    let idx = if ra < 0x1_0000_0000 {
+                        0
+                    } else if ra >= 0x5_0000_0000 && ra < 0x9_0000_0000 {
+                        1
+                    } else if ra >= 0x9_0000_0000 && ra < 0xa_0000_0000 {
+                        let mx = crate::lsd_xray::gfx09_max_gen(ra, rb);
+                        if mx == 0 {
+                            AO_STATS[12].fetch_add(1, Ordering::Relaxed);
+                        } else if mx == 1 {
+                            AO_STATS[13].fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            AO_STATS[14].fetch_add(1, Ordering::Relaxed);
+                        }
+                        2
+                    } else if ra >= 0xa_0000_0000 && ra < 0xc_0000_0000 {
+                        3
+                    } else {
+                        4
+                    };
+                    AO_STATS[2 + idx * 2].fetch_add(1, Ordering::Relaxed);
+                    AO_STATS[3 + idx * 2].fetch_add(sz, Ordering::Relaxed);
+                }
+                let now = now_ms();
+                let last = AO_LAST.load(Ordering::Relaxed);
+                if now >= last + 15_000 && AO_LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                    let s: [u64; 15] = std::array::from_fn(|i| AO_STATS[i].swap(0, Ordering::Relaxed));
+                    tracing::info!(
+                        target: "victory_gpu::host",
+                        "[LSD-ASKONCE-15S] calls={} ranges={} | 32b={}({:.0}MB) s05={}({:.0}MB) g09={}({:.0}MB g0={} g1={} g2p={}) wc0a={}({:.0}MB) oth={}({:.0}MB)",
+                        s[0], s[1],
+                        s[2], s[3] as f64 / 1048576.0,
+                        s[4], s[5] as f64 / 1048576.0,
+                        s[6], s[7] as f64 / 1048576.0, s[12], s[13], s[14],
+                        s[8], s[9] as f64 / 1048576.0,
+                        s[10], s[11] as f64 / 1048576.0,
+                    );
+                }
+            }
             crate::watch::ask_once(&batch.ranges);
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
@@ -7980,6 +8025,13 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        if shadow.is_giant_heap() && len > 0 {
+            let (gb, gl) = crate::lsd_xray::giant_direct_ranges();
+            let end = address.saturating_add(len);
+            if gb[..gl].iter().any(|&(rb, re)| address >= rb && end <= re) {
+                return;
+            }
+        }
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {

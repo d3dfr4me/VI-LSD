@@ -111,6 +111,10 @@ pub(crate) struct Shadow {
     wc: AtomicU8,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// Victory-LSD: highest `stream05` page generation at which every 64 KiB page
+    /// of this shadow was verified uploaded and clean (0 = not yet verified).
+    /// Enables 2 ns lock-free `nothing_new` without acquiring `self.copied.lock()`.
+    s05_clean_epoch: std::sync::atomic::AtomicU32,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -4066,6 +4070,7 @@ impl Shadow {
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
+            s05_clean_epoch: std::sync::atomic::AtomicU32::new(0),
             place: None,
         }
     }
@@ -5007,19 +5012,25 @@ impl Shadow {
         }
         // Victory-LSD: direct lock-free generation pipelines for Arena #2 (`stream05`)
         // and Arena #3/#4/#5/#6 (`gfx09`).
-        let direct_gen: Option<fn(usize) -> u32> =
-            if crate::lsd_xray::stream05_on() && crate::lsd_xray::is_stream05(self.start) {
-                Some(crate::lsd_xray::s05_page_gen)
-            } else if crate::lsd_xray::gfx09_range_managed(from, to) {
-                Some(crate::lsd_xray::gfx09_page_gen)
-            } else {
-                None
-            };
+        let is_s05 = crate::lsd_xray::stream05_on() && crate::lsd_xray::is_stream05(self.start);
+        let direct_gen: Option<fn(usize) -> u32> = if is_s05 {
+            Some(crate::lsd_xray::s05_page_gen)
+        } else if crate::lsd_xray::gfx09_range_managed(from, to) {
+            Some(crate::lsd_xray::gfx09_page_gen)
+        } else {
+            None
+        };
         if let Some(page_gen) = direct_gen {
             if self.has_pending.load(Ordering::Acquire)
                 && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
             {
                 return false;
+            }
+            if is_s05 {
+                let ce = self.s05_clean_epoch.load(Ordering::Acquire);
+                if ce != 0 && crate::lsd_xray::s05_max_gen(from, to) <= ce {
+                    return true;
+                }
             }
             let base = start / PAGE;
             let last = (to - 1) / PAGE;
@@ -5028,6 +5039,23 @@ impl Shadow {
                 let taken = copied.pages.get(p - base).copied().unwrap_or(0);
                 if taken == 0 || taken != page_gen(p) as u64 {
                     return false;
+                }
+            }
+            if is_s05 && !copied.pages.is_empty() {
+                let mut mx = 0u32;
+                let mut all_clean = true;
+                for (i, &taken) in copied.pages.iter().enumerate() {
+                    let g = page_gen(base + i);
+                    if taken == 0 || taken != g as u64 {
+                        all_clean = false;
+                        break;
+                    }
+                    if g > mx {
+                        mx = g;
+                    }
+                }
+                if all_clean && mx != 0 {
+                    self.s05_clean_epoch.store(mx, Ordering::Release);
                 }
             }
             return true;
