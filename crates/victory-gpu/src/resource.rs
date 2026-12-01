@@ -3513,6 +3513,11 @@ fn hand_out_resource(
         if !lazy() {
             let _ = hosted(at as This, true);
         }
+    } else if crate::lsd_xray::exact_readback_on() && resource.heap.kind == 3 && resource.desc.width > 0 {
+        let va = resource.data() as u64;
+        if va != 0 {
+            crate::lsd_xray::register_readback_range(va, resource.desc.width, "HEAP_READBACK");
+        }
     }
     #[cfg(windows)]
     if desc.dimension == BUFFER {
@@ -3973,10 +3978,39 @@ extern "system" fn resource_release(this: This) -> u32 {
 }
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
-extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    let r = resource(this);
+    let ptr = r.data();
+    if crate::lsd_xray::exact_readback_on() && !ptr.is_null() {
+        #[repr(C)]
+        struct D3D12Range {
+            begin: usize,
+            end: usize,
+        }
+        let (is_read, sub_off, sub_len) = if read.is_null() {
+            (true, 0u64, r.desc.width.max(4096))
+        } else {
+            // SAFETY: caller passed a valid `D3D12_RANGE` pointer per D3D12 ABI.
+            let range = unsafe { &*read.cast::<D3D12Range>() };
+            if range.end > range.begin {
+                (true, range.begin as u64, (range.end - range.begin) as u64)
+            } else {
+                (false, 0, 0)
+            }
+        };
+        if is_read {
+            let va = (ptr as u64).saturating_add(sub_off);
+            let len = if r.desc.dimension == BUFFER && r.desc.width > 0 {
+                sub_len.min(r.desc.width.saturating_sub(sub_off)).max(1)
+            } else {
+                sub_len.max(4096)
+            };
+            crate::lsd_xray::register_readback_range(va, len, "MAP_READ");
+        }
+    }
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
-        unsafe { out.write(resource(this).data()) };
+        unsafe { out.write(ptr) };
     }
     S_OK
 }

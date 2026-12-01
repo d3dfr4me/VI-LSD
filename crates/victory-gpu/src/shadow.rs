@@ -3993,6 +3993,31 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
+        // Victory-LSD: exact game-driven readback pipeline (`VICTORY_LSD_EXACT_READBACK=1`).
+        // Only buffers explicitly mapped for CPU read (or created on a READBACK heap)
+        // copy back from GPU -> CPU. Every other GPU-written card buffer stays on card
+        // with zero hashes, zero compares, zero fetches, and zero flight-settle waits.
+        if crate::lsd_xray::exact_readback_on() && (self.card.is_some() || self.mapped) {
+            let write_len = len.min(self.left(address));
+            if !crate::lsd_xray::overlaps_readback(address, write_len) {
+                self.written.store(true, Ordering::Relaxed);
+                // If this buffer is not 4 KiB page-aligned on both ends, a CPU-written
+                // neighbor on the same 4 KiB page would trigger a false-positive dirty
+                // page refresh that overwrites GPU-computed bytes with stale guest RAM.
+                // `changes_only` diffs guest RAM against our staging copy so only bytes
+                // the CPU actually changed inside *this* buffer go up.
+                if (self.start & 0xfff) != 0 || ((self.start + self.len) & 0xfff) != 0 {
+                    self.changes_only.store(true, Ordering::Relaxed);
+                }
+                WC_LEFT.fetch_add(write_len, Ordering::Relaxed);
+                crate::lsd_xray::note_readback_decision(false);
+                return;
+            }
+            crate::lsd_xray::note_readback_decision(true);
+            self.written.store(true, Ordering::Relaxed);
+            list.defer_gpu_write(self, address as usize, write_len as usize);
+            return;
+        }
         // Write-combined title memory, which the title's CPU does not read
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
@@ -5802,6 +5827,17 @@ impl Shadow {
             self.walls_merged(hi - lo, merged as usize);
             if merged > 0 {
                 self.note_landing(lo, hi);
+                if crate::lsd_xray::read_probe_on() {
+                    crate::lsd_xray::arm_read_probe(
+                        self.start,
+                        self.len,
+                        self.write_combined(),
+                        true,
+                        self.start.saturating_add(lo as u64),
+                        (hi - lo) as u64,
+                        merged,
+                    );
+                }
             }
             if crate::lsd_xray::on() {
                 crate::lsd_xray::record_giant_back_piece(self.len, self.write_combined(), lo, hi, merged);
@@ -5847,6 +5883,17 @@ impl Shadow {
         // is looked at again when the next flight that declared the range
         // lands.
         let put = unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) };
+        if put > 0 && crate::lsd_xray::read_probe_on() {
+            crate::lsd_xray::arm_read_probe(
+                self.start,
+                self.len,
+                self.write_combined(),
+                false,
+                self.start.saturating_add(at as u64),
+                n as u64,
+                put,
+            );
+        }
         if crate::lsd_xray::on() {
             crate::lsd_xray::record_copy_back(
                 self.start,

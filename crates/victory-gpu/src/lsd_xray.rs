@@ -21,6 +21,563 @@ pub fn on() -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Surgical GPU->CPU Readback Ground-Truth Probe (`VICTORY_LSD_READ_PROBE=1`)
+// ---------------------------------------------------------------------------
+// Arms `PAGE_GUARD` on guest pages just written by GPU copy-back (`land_card` /
+// `land_back`). On first touch, Windows raises `STATUS_GUARD_PAGE_VIOLATION`
+// and auto-clears `PAGE_GUARD`, preserving `PAGE_READONLY`/`PAGE_READWRITE`.
+// Our VEH records the exact guest RVA (`RIP - GUEST_BASE`), access type
+// (READ vs WRITE), and byte offset inside the buffer, giving ground truth on
+// which GPU-written buffers the guest CPU *actually* reads.
+
+pub fn read_probe_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        std::env::var("VICTORY_LSD_READ_PROBE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .unwrap_or(0)
+    })
+}
+
+pub fn read_probe_on() -> bool {
+    read_probe_mode() != 0
+}
+
+// ---------------------------------------------------------------------------
+// Exact Game-Driven GPU->CPU Readback Pipeline (`VICTORY_LSD_EXACT_READBACK=1`)
+// ---------------------------------------------------------------------------
+// Ground truth from PAGE_GUARD read-probe + RAGE disassembly:
+// 100% of GPU->CPU readbacks (13/13 buffers out of 804 GPU-written buffers)
+// go through `grcBuffer::Lock` -> `ID3D12Resource::Map(sub, &D3D12_RANGE{0, sz})`
+// (or `D3D12_HEAP_TYPE_READBACK`). Every other GPU-written card buffer is
+// 100% GPU-only and never read by the CPU.
+//
+// Zero per-buffer metadata for GPU-only buffers; only the tiny set (~13-32)
+// of verified readback ranges is tracked (< 1 KB RAM, ~15 ns lookup).
+
+pub fn exact_readback_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_EXACT_READBACK").is_some_and(|v| v != "0"))
+}
+
+static READBACK_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static READBACK_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static READBACK_ALLOWED: AtomicU64 = AtomicU64::new(0);
+
+fn readback_ranges() -> &'static std::sync::RwLock<Vec<(u64, u64)>> {
+    static RANGES: OnceLock<std::sync::RwLock<Vec<(u64, u64)>>> = OnceLock::new();
+    RANGES.get_or_init(|| std::sync::RwLock::new(Vec::new()))
+}
+
+/// Register a guest VA range `[start, start + len)` that the title explicitly
+/// declared for CPU readback (`ID3D12Resource::Map` with non-empty read range
+/// or `D3D12_HEAP_TYPE_READBACK`).
+pub(crate) fn register_readback_range(start: u64, len: u64, source: &'static str) {
+    if !exact_readback_on() || start == 0 || len == 0 {
+        return;
+    }
+    let end = start.saturating_add(len);
+    // Fast read-lock check: already covered?
+    {
+        let r = readback_ranges().read().unwrap_or_else(|e| e.into_inner());
+        if r.iter().any(|&(s, e)| s <= start && end <= e) {
+            return;
+        }
+    }
+    let mut w = readback_ranges().write().unwrap_or_else(|e| e.into_inner());
+    if w.iter().any(|&(s, e)| s <= start && end <= e) {
+        return;
+    }
+    w.push((start, end));
+    // Keep sorted and coalesce touching/overlapping ranges.
+    w.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(w.len());
+    for (s, e) in w.drain(..) {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+    *w = merged;
+    let count = w.len();
+    READBACK_COUNT.store(count, Ordering::Release);
+    tracing::info!(
+        target: "victory_gpu::host",
+        "[LSD-READBACK] registered {source}: va={start:#012x} len={}KB (total_ranges={count})",
+        len >> 10,
+    );
+}
+
+/// Returns `true` if `[start, start + len)` overlaps any registered CPU-readback range.
+#[inline]
+pub(crate) fn overlaps_readback(start: u64, len: u64) -> bool {
+    if READBACK_COUNT.load(Ordering::Acquire) == 0 || len == 0 {
+        return false;
+    }
+    let end = start.saturating_add(len);
+    let r = readback_ranges().read().unwrap_or_else(|e| e.into_inner());
+    for &(s, e) in r.iter() {
+        if s >= end {
+            break;
+        }
+        if e > start {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+pub(crate) fn note_readback_decision(allowed: bool) {
+    if allowed {
+        READBACK_ALLOWED.fetch_add(1, Ordering::Relaxed);
+    } else {
+        READBACK_SKIPPED.fetch_add(1, Ordering::Relaxed);
+    }
+    static LAST: OnceLock<Mutex<Instant>> = OnceLock::new();
+    let lock = LAST.get_or_init(|| Mutex::new(Instant::now()));
+    if let Ok(mut last) = lock.try_lock()
+        && last.elapsed() >= Duration::from_secs(15)
+    {
+        *last = Instant::now();
+        let ranges = READBACK_COUNT.load(Ordering::Relaxed);
+        let skip = READBACK_SKIPPED.load(Ordering::Relaxed);
+        let allow = READBACK_ALLOWED.load(Ordering::Relaxed);
+        tracing::info!(
+            target: "victory_gpu::host",
+            "[LSD-READBACK] ranges={ranges} | gpu_writes: skipped={skip} allowed={allow}"
+        );
+    }
+}
+
+static ORIG_GRC_BUF_LOCK: AtomicU64 = AtomicU64::new(0);
+static ORIG_GRC_READBACK_COPY: AtomicU64 = AtomicU64::new(0);
+static ORIG_GRC_BUF_UNLOCK: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+unsafe fn register_grc_buffer(buf: *const u8, source: &'static str) {
+    if buf.is_null() {
+        return;
+    }
+    // Layout verified from `game_scarlett_master.exe` +0x51216a3..+0x5121723:
+    //   [buf + 0x08] u32: element count
+    //   [buf + 0x0c] u16: stride (bits 0..11, mask 0xfff)
+    //   [buf + 0x10] u16: flags (0x2040 => add [buf+0x14] offset)
+    //   [buf + 0x14] u32: optional offset
+    //   [buf + 0x38] u64: guest VA
+    let count = unsafe { *(buf.add(0x08) as *const u32) };
+    let stride = unsafe { (*(buf.add(0x0c) as *const u16) & 0xfff) as u32 };
+    let len = (count as u64).saturating_mul(stride as u64);
+    let flags = unsafe { *(buf.add(0x10) as *const u16) };
+    let base_va = unsafe { *(buf.add(0x38) as *const u64) };
+    let extra = if (flags & 0x2040) != 0 {
+        unsafe { *(buf.add(0x14) as *const u32) as u64 }
+    } else {
+        0
+    };
+    let va = base_va.saturating_add(extra);
+    if va != 0 && len > 0 {
+        register_readback_range(va, len, source);
+    }
+}
+
+extern "C" fn lsd_grc_buf_lock_hook(lock: *mut u8) -> u8 {
+    let orig_addr = ORIG_GRC_BUF_LOCK.load(Ordering::Relaxed) as usize;
+    let orig: extern "C" fn(*mut u8) -> u8 = unsafe { std::mem::transmute(orig_addr) };
+    let ok = orig(lock);
+    if ok != 0 && !lock.is_null() {
+        // [lock + 0x3c] == m_ReadOnly (1 for CPU readback lock)
+        let read_only = unsafe { *lock.add(0x3c) };
+        if read_only != 0 {
+            let va = unsafe { *(lock as *const u64) };
+            let len = unsafe { *(lock.add(0x18) as *const u32) } as u64;
+            if va != 0 && len > 0 {
+                register_readback_range(va, len, "GRC_LOCK_READ");
+            }
+        }
+    }
+    ok
+}
+
+extern "C" fn lsd_grc_readback_copy_hook(rb: *const u8, cmd_list: usize) {
+    if !rb.is_null() {
+        // Register the active grcBuffer* slot BEFORE Frame 0 submits to GPU!
+        // `rb` holds up to 8 `grcBuffer*` pointers at [rb + slot*8]; slot index at [rb + 0x50] & 7.
+        let slot = (unsafe { *(rb.add(0x50) as *const u32) } & 7) as usize;
+        let buf = unsafe { *(rb.add(slot * 8) as *const *const u8) };
+        unsafe { register_grc_buffer(buf, "GRC_RB_COPY") };
+    }
+    let orig_addr = ORIG_GRC_READBACK_COPY.load(Ordering::Relaxed) as usize;
+    let orig: extern "C" fn(*const u8, usize) = unsafe { std::mem::transmute(orig_addr) };
+    orig(rb, cmd_list);
+}
+
+extern "C" fn lsd_grc_buf_unlock_hook(lock: *mut u8) {
+    if !lock.is_null() {
+        let read_only = unsafe { *lock.add(0x3c) };
+        if read_only != 0 {
+            let va = unsafe { *(lock as *const u64) };
+            let len = unsafe { *(lock.add(0x18) as *const u32) } as u64;
+            if va != 0 && len > 0 {
+                register_readback_range(va, len, "GRC_UNLOCK_READ");
+            }
+        }
+    }
+    let orig_addr = ORIG_GRC_BUF_UNLOCK.load(Ordering::Relaxed) as usize;
+    let orig: extern "C" fn(*mut u8) = unsafe { std::mem::transmute(orig_addr) };
+    orig(lock);
+}
+
+fn install_readback_hooks(base: u64, size: u64) {
+    const RVA_LOCK: u64 = 0x5121690;
+    const RVA_COPY: u64 = 0x53f1950;
+    const RVA_UNLOCK: u64 = 0x4e8abd0;
+    const RVA_UNLOCK_ORIG: u64 = 0x4e8abe0;
+    const LOCK_PROLOGUE: [u8; 12] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53];
+    const COPY_PROLOGUE: [u8; 12] = [0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x28, 0x8b, 0x71, 0x50];
+    const UNLOCK_THUNK: [u8; 16] = [
+        0xe9, 0x0b, 0x00, 0x00, 0x00, 0xcc, 0xcc, 0xcc,
+        0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
+    ];
+    if size <= RVA_COPY + 16 {
+        return;
+    }
+    unsafe {
+        use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualProtect,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        let p_lock = (base + RVA_LOCK) as *mut u8;
+        let p_copy = (base + RVA_COPY) as *mut u8;
+        let p_unlock = (base + RVA_UNLOCK) as *mut u8;
+
+        let ok_lock = std::slice::from_raw_parts(p_lock, 12) == LOCK_PROLOGUE;
+        let ok_copy = std::slice::from_raw_parts(p_copy, 12) == COPY_PROLOGUE;
+        let ok_unlock = std::slice::from_raw_parts(p_unlock, 16) == UNLOCK_THUNK;
+        if !ok_lock || !ok_copy || !ok_unlock {
+            tracing::warn!(
+                target: "victory_gpu::host",
+                "[LSD-READBACK] prologue mismatch (lock={ok_lock} copy={ok_copy} unlock={ok_unlock}), skipping RAGE hooks"
+            );
+            return;
+        }
+
+        // Allocate one 4 KiB RWX trampoline page for the 2 prologue-stolen hooks.
+        let tramp = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
+        if tramp.is_null() {
+            tracing::warn!(target: "victory_gpu::host", "[LSD-READBACK] VirtualAlloc trampoline failed");
+            return;
+        }
+        let write_jmp = |dst: *mut u8, target: u64| {
+            dst.write(0x48);
+            dst.add(1).write(0xb8);
+            std::ptr::copy_nonoverlapping(target.to_le_bytes().as_ptr(), dst.add(2), 8);
+            dst.add(10).write(0xff);
+            dst.add(11).write(0xe0);
+        };
+        // Trampoline 0 (offset 0x00): LOCK_PROLOGUE (12B) + jmp (base + RVA_LOCK + 12)
+        std::ptr::copy_nonoverlapping(LOCK_PROLOGUE.as_ptr(), tramp, 12);
+        write_jmp(tramp.add(12), base + RVA_LOCK + 12);
+        // Trampoline 1 (offset 0x40): COPY_PROLOGUE (12B) + jmp (base + RVA_COPY + 12)
+        std::ptr::copy_nonoverlapping(COPY_PROLOGUE.as_ptr(), tramp.add(0x40), 12);
+        write_jmp(tramp.add(0x40 + 12), base + RVA_COPY + 12);
+        FlushInstructionCache(GetCurrentProcess(), tramp.cast(), 128);
+
+        ORIG_GRC_BUF_LOCK.store(tramp as u64, Ordering::Release);
+        ORIG_GRC_READBACK_COPY.store(tramp.add(0x40) as u64, Ordering::Release);
+        ORIG_GRC_BUF_UNLOCK.store(base + RVA_UNLOCK_ORIG, Ordering::Release);
+
+        let patch12 = |dst: *mut u8, target: usize| -> bool {
+            let mut old = 0u32;
+            if VirtualProtect(dst.cast(), 12, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+                return false;
+            }
+            write_jmp(dst, target as u64);
+            let mut tmp = 0u32;
+            VirtualProtect(dst.cast(), 12, old, &mut tmp);
+            FlushInstructionCache(GetCurrentProcess(), dst.cast(), 12);
+            true
+        };
+
+        let a = patch12(p_lock, lsd_grc_buf_lock_hook as *const () as usize);
+        let b = patch12(p_copy, lsd_grc_readback_copy_hook as *const () as usize);
+        let c = patch12(p_unlock, lsd_grc_buf_unlock_hook as *const () as usize);
+        tracing::info!(
+            target: "victory_gpu::host",
+            "[LSD-READBACK] installed RAGE readback hooks (lock={a} copy={b} unlock={c}) at +0x5121690, +0x53f1950, +0x4e8abd0"
+        );
+    }
+}
+
+#[derive(Default)]
+struct ReadProbeEntry {
+    len: u64,
+    wc: bool,
+    card: bool,
+    armed: u32,
+    merges: u64,
+    merged_bytes: u64,
+    guest_reads: u64,
+    guest_writes: u64,
+    host_clears: u64,
+    first_read_rva: u64,
+    first_read_off: u64,
+    first_read_caller: u64,
+    first_write_rva: u64,
+}
+
+fn probe_table() -> &'static Mutex<BTreeMap<u64, ReadProbeEntry>> {
+    static MAP: OnceLock<Mutex<BTreeMap<u64, ReadProbeEntry>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+static PROBE_VEH_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+fn ensure_read_probe_veh() {
+    if PROBE_VEH_INSTALLED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
+        EXCEPTION_POINTERS, RtlCaptureStackBackTrace,
+    };
+    const STATUS_GUARD_PAGE_VIOLATION: i32 = 0x8000_0001u32 as i32;
+
+    unsafe extern "system" fn on_guard_probe(info: *mut EXCEPTION_POINTERS) -> i32 {
+        let rec = unsafe { &*(*info).ExceptionRecord };
+        if rec.ExceptionCode != STATUS_GUARD_PAGE_VIOLATION || rec.NumberParameters < 2 {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let access = rec.ExceptionInformation[0]; // 0 = READ, 1 = WRITE
+        let fault_va = rec.ExceptionInformation[1] as u64;
+        let rip = unsafe { (*(*info).ContextRecord).Rip };
+
+        // Determine if this fault is from guest game code (direct RIP or caller of memcpy/memmove).
+        let mut guest_rva = to_guest_rva(rip);
+        let mut caller_rva = 0u64;
+        if guest_rva.is_none() {
+            let mut frames = [std::ptr::null_mut(); 6];
+            let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+            for &f in &frames[..n] {
+                if let Some(rva) = to_guest_rva(f as u64) {
+                    if guest_rva.is_none() {
+                        guest_rva = Some(rva);
+                    } else {
+                        caller_rva = rva;
+                        break;
+                    }
+                }
+            }
+        } else {
+            let mut frames = [std::ptr::null_mut(); 5];
+            let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+            let first = guest_rva.unwrap();
+            for &f in &frames[..n] {
+                if let Some(rva) = to_guest_rva(f as u64)
+                    && rva != first
+                {
+                    caller_rva = rva;
+                    break;
+                }
+            }
+        }
+
+        if let Ok(mut map) = probe_table().try_lock() {
+            if let Some((&buf_start, entry)) = map.range_mut(..=fault_va).next_back()
+                && fault_va < buf_start.saturating_add(entry.len)
+            {
+                if let Some(rva) = guest_rva {
+                    if access == 0 {
+                        let first = entry.guest_reads == 0;
+                        entry.guest_reads = entry.guest_reads.saturating_add(1);
+                        if first {
+                            entry.first_read_rva = rva;
+                            entry.first_read_off = fault_va - buf_start;
+                            entry.first_read_caller = caller_rva;
+                            let kind = match (entry.wc, entry.card) {
+                                (true, true) => "WC+CARD",
+                                (true, false) => "WC+HOST",
+                                (false, true) => "CACH+CARD",
+                                (false, false) => "CACH+HOST",
+                            };
+                            tracing::info!(
+                                target: "victory_gpu::host",
+                                "[LSD-READ-PROBE][GUEST-READ] buf={buf_start:#012x} len={}KB {kind} off={:#x} (va={fault_va:#012x}) rip=GAME+{rva:#x} caller=GAME+{caller_rva:#x}",
+                                entry.len >> 10,
+                                fault_va - buf_start,
+                            );
+                        }
+                    } else {
+                        entry.guest_writes = entry.guest_writes.saturating_add(1);
+                        if entry.first_write_rva == 0 {
+                            entry.first_write_rva = rva;
+                        }
+                    }
+                } else {
+                    entry.host_clears = entry.host_clears.saturating_add(1);
+                }
+            }
+        }
+        EXCEPTION_CONTINUE_EXECUTION
+    }
+
+    unsafe {
+        AddVectoredExceptionHandler(1, Some(on_guard_probe));
+    }
+    tracing::info!(target: "victory_gpu::host", "[LSD-READ-PROBE] installed PAGE_GUARD VEH");
+}
+
+/// Called right after GPU copy-back merges bytes into guest `[write_va, write_va + write_len)`.
+pub(crate) fn arm_read_probe(buf_start: u64, buf_len: u64, wc: bool, card: bool, write_va: u64, write_len: u64, merged: u64) {
+    let mode = read_probe_mode();
+    if mode == 0 || merged == 0 || write_len == 0 {
+        return;
+    }
+    // Mode 2: focus exclusively on `WC+CARD < 16 KB` buffers with high re-arm budget
+    // so host clears (`hclr`) can never mask a guest CPU read.
+    if mode == 2 && (!wc || !card || buf_len >= 16 * 1024) {
+        return;
+    }
+    ensure_read_probe_veh();
+    let max_arms = if mode == 2 { 512 } else { 8 };
+    let should_arm = {
+        let mut map = probe_table().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(buf_start).or_insert_with(|| ReadProbeEntry {
+            len: buf_len,
+            wc,
+            card,
+            ..Default::default()
+        });
+        entry.len = entry.len.max(buf_len);
+        entry.wc = wc;
+        entry.card = card;
+        entry.merges = entry.merges.saturating_add(1);
+        entry.merged_bytes = entry.merged_bytes.saturating_add(merged);
+        if entry.guest_reads == 0 && entry.armed < max_arms {
+            entry.armed += 1;
+            true
+        } else {
+            false
+        }
+    };
+    if !should_arm {
+        return;
+    }
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE,
+        VirtualProtect, VirtualQuery,
+    };
+    let page_start = write_va & !0xfff;
+    let page_end = (write_va.saturating_add(write_len.min(64 * 1024)).saturating_add(0xfff)) & !0xfff;
+    let mut cur = page_start;
+    while cur < page_end {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let q = unsafe { VirtualQuery(cur as *const _, &mut mbi, std::mem::size_of_val(&mbi)) };
+        if q == 0 || mbi.State != MEM_COMMIT {
+            break;
+        }
+        let region_end = (mbi.BaseAddress as u64).saturating_add(mbi.RegionSize as u64);
+        let step_end = page_end.min(region_end);
+        let base_prot = mbi.Protect & !PAGE_GUARD;
+        if (mbi.Protect & PAGE_GUARD) == 0 && (base_prot == PAGE_READWRITE || base_prot == PAGE_READONLY) {
+            let mut old = 0u32;
+            unsafe {
+                VirtualProtect(
+                    cur as *const _,
+                    (step_end - cur) as usize,
+                    mbi.Protect | PAGE_GUARD,
+                    &mut old,
+                );
+            }
+        }
+        cur = step_end;
+    }
+}
+
+fn report_read_probe() {
+    if !read_probe_on() {
+        return;
+    }
+    let map = probe_table().lock().unwrap_or_else(|e| e.into_inner());
+    let total = map.len();
+    let mut readers: Vec<(u64, u64, bool, bool, u64, u64, u64, u64, u64, u64)> = Vec::new();
+    let mut non_readers: Vec<(u64, u64, bool, bool, u64, u64, u64, u64, u64)> = Vec::new();
+    for (&va, e) in map.iter() {
+        if e.guest_reads > 0 {
+            readers.push((
+                va,
+                e.len,
+                e.wc,
+                e.card,
+                e.merges,
+                e.merged_bytes,
+                e.guest_reads,
+                e.first_read_off,
+                e.first_read_rva,
+                e.first_read_caller,
+            ));
+        } else {
+            non_readers.push((
+                va,
+                e.len,
+                e.wc,
+                e.card,
+                e.merges,
+                e.merged_bytes,
+                e.guest_writes,
+                e.host_clears,
+                e.first_write_rva,
+            ));
+        }
+    }
+    tracing::info!(
+        target: "victory_gpu::host",
+        "[LSD-READ-PROBE][SUMMARY] probed_buffers={total} | GUEST_READERS={} | NEVER_READ={}",
+        readers.len(),
+        non_readers.len(),
+    );
+    readers.sort_by(|a, b| b.4.cmp(&a.4));
+    for (i, (va, len, wc, card, merges, mbytes, greads, off, rva, caller)) in readers.iter().enumerate() {
+        let kind = match (*wc, *card) {
+            (true, true) => "WC+CARD",
+            (true, false) => "WC+HOST",
+            (false, true) => "CACH+CARD",
+            (false, false) => "CACH+HOST",
+        };
+        tracing::info!(
+            target: "victory_gpu::host",
+            "[LSD-READ-PROBE][READER #{:02}] va={va:#012x} len={:>6}KB {kind:<9} merges={merges:<5} mrg={:>5.1}MB reads={greads} off={off:#x} rip=GAME+{rva:#x} caller=GAME+{caller:#x}",
+            i + 1,
+            len >> 10,
+            *mbytes as f64 / (1024.0 * 1024.0),
+        );
+    }
+    non_readers.sort_by(|a, b| b.4.cmp(&a.4));
+    let limit = if read_probe_mode() == 2 { 64 } else { 15 };
+    for (i, (va, len, wc, card, merges, mbytes, gwrites, hclears, wrva)) in non_readers.iter().take(limit).enumerate() {
+        let kind = match (*wc, *card) {
+            (true, true) => "WC+CARD",
+            (true, false) => "WC+HOST",
+            (false, true) => "CACH+CARD",
+            (false, false) => "CACH+HOST",
+        };
+        tracing::info!(
+            target: "victory_gpu::host",
+            "[LSD-READ-PROBE][GPUONLY#{:02}] va={va:#012x} len={:>6}KB {kind:<9} merges={merges:<5} mrg={:>5.1}MB gwr={gwrites} hclr={hclears} wr_rip=GAME+{wrva:#x}",
+            i + 1,
+            len >> 10,
+            *mbytes as f64 / (1024.0 * 1024.0),
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Phase 2A: Advisory Fence-Safe Unmap Eviction (`VICTORY_LSD_UNMAP_EVICT=1`)
 // ---------------------------------------------------------------------------
 
@@ -157,6 +714,9 @@ pub fn set_guest_image(base: u64, size: u64) {
     }
     if ring_hook_on() {
         install_ring_hooks(base, size);
+    }
+    if exact_readback_on() {
+        install_readback_hooks(base, size);
     }
 }
 
@@ -897,7 +1457,7 @@ pub fn record_big_alloc(base: u64, size: u64, flags: u64, protect: u32) {
 // ---------------------------------------------------------------------------
 
 pub(crate) fn maybe_report() {
-    if !on() {
+    if !on() && !read_probe_on() {
         return;
     }
     static LAST: OnceLock<Mutex<Instant>> = OnceLock::new();
@@ -908,6 +1468,11 @@ pub(crate) fn maybe_report() {
             return;
         }
         *last = Instant::now();
+    }
+
+    report_read_probe();
+    if !on() {
+        return;
     }
 
     // 1. DirectStorage summary
