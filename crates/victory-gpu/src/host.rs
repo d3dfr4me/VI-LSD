@@ -6441,6 +6441,13 @@ impl Host {
                         continue;
                     }
                 }
+                if s.0.is_giant_heap() {
+                    let Some((na, nb)) = crate::lsd_xray::fh_trim_range(a, b) else {
+                        continue;
+                    };
+                    ranges.push((na, nb));
+                    continue;
+                }
                 ranges.push((a, b));
             }
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);

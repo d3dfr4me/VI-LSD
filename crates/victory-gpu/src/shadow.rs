@@ -2755,7 +2755,7 @@ fn register_giant_shadow(shadow: &Arc<Shadow>) {
 /// allocator hook directly into the 174 MiB shadow's mapping (either ReBAR
 /// `GPU_UPLOAD` with `VICTORY_LSD_GIANT_BAR=1`, or `card.staging` + `card_changed`).
 pub(crate) fn flush_ring_dirty() {
-    if !crate::lsd_xray::ring_hook_on() {
+    if !crate::lsd_xray::ring_hook_on() && !crate::lsd_xray::frame_heap_on() {
         return;
     }
     let Some(shadow) = GIANT_SHADOW
@@ -2772,10 +2772,7 @@ pub(crate) fn flush_ring_dirty() {
     thread_local! {
         static RUNS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    RUNS.with_borrow_mut(|runs| {
-        let Some(rbase) = crate::lsd_xray::drain_ring_dirty(runs) else {
-            return;
-        };
+    let upload_runs = |base_va: usize, runs: &[(usize, usize)]| {
         if runs.is_empty() {
             return;
         }
@@ -2789,7 +2786,7 @@ pub(crate) fn flush_ring_dirty() {
         let sstart = shadow.start as usize;
         let slen = shadow.len as usize;
         for &(off, len) in runs.iter() {
-            let guest_from = rbase + off;
+            let guest_from = base_va + off;
             if guest_from < sstart {
                 continue;
             }
@@ -2802,9 +2799,8 @@ pub(crate) fn flush_ring_dirty() {
                 continue;
             }
             if !direct_upload {
-                // SAFETY: Region 3 (`[rbase, rbase + rsize)`) is permanently mapped
-                // committed RAM for the lifetime of the 185 MiB heap, and `dst_off + n <= slen`
-                // lies inside `shadow.data`.
+                // SAFETY: Region 3 and `grcFrameHeap` rings are permanently mapped
+                // committed RAM inside the 178 MiB heap, and `dst_off + n <= slen`.
                 unsafe {
                     std::ptr::copy_nonoverlapping(guest_from as *const u8, shadow.data.add(dst_off), n);
                 }
@@ -2812,6 +2808,14 @@ pub(crate) fn flush_ring_dirty() {
             if shadow.card.is_some() {
                 shadow.card_changed(dst_off, dst_off + n);
             }
+        }
+    };
+    RUNS.with_borrow_mut(|runs| {
+        if let Some(rbase) = crate::lsd_xray::drain_ring_dirty(runs) {
+            upload_runs(rbase, runs);
+        }
+        if let Some(anchor) = crate::lsd_xray::drain_fh_dirty(runs) {
+            upload_runs(anchor, runs);
         }
     });
 }
@@ -3655,7 +3659,11 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// carded `BUFFERS` that have been idle for >= 2 s with no shader writes
 /// (`before.is_none()`), no pending dirty ranges, and not `changes_only` / giant heap.
 fn trim_idle_staging() {
-    if !lazy_staging() {
+    // Disabled MEM_DECOMMIT: decommitting an already-committed `Card::staging`
+    // buffer zero-fills its pages on recommit, corrupting partial refreshes of
+    // static face/character geometry. Keep lazy `MEM_RESERVE` on allocation only
+    // (direct-upload buffers never commit staging at all).
+    if true || !lazy_staging() {
         return;
     }
     let now = lazy_now_ms();
@@ -4877,7 +4885,7 @@ impl Shadow {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (mut from, to) = (address.max(start), (address + len).min(end));
+        let (mut from, mut to) = (address.max(start), (address + len).min(end));
         if from >= to {
             return true;
         }
@@ -4896,6 +4904,15 @@ impl Shadow {
                 if from >= to {
                     crate::lsd_xray::add_ring_skipped_refresh();
                     return true;
+                }
+            }
+        }
+        if self.is_giant_heap() {
+            match crate::lsd_xray::fh_trim_range(from, to) {
+                None => return true,
+                Some((nf, nt)) => {
+                    from = nf;
+                    to = nt;
                 }
             }
         }
@@ -4962,6 +4979,15 @@ impl Shadow {
                 from = from.max(rend);
                 if from >= to {
                     return 0;
+                }
+            }
+        }
+        if self.is_giant_heap() {
+            match crate::lsd_xray::fh_trim_range(from, to) {
+                None => return 0,
+                Some((nf, nt)) => {
+                    from = nf;
+                    to = nt;
                 }
             }
         }

@@ -4021,6 +4021,9 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
 extern "system" fn unmap(this: This, _sub: u32, written: *const c_void) {
     if crate::lsd_xray::gfx09_on() && !crate::lsd_xray::gfx09_unlock_suppresses_unmap() {
         let r = resource(this);
+        if r.desc.dimension != BUFFER {
+            return;
+        }
         let ptr = r.data();
         if !ptr.is_null() && crate::lsd_xray::is_gfx09(ptr as u64) {
             #[repr(C)]
@@ -4029,14 +4032,7 @@ extern "system" fn unmap(this: This, _sub: u32, written: *const c_void) {
                 end: usize,
             }
             if written.is_null() {
-                let len = if r.desc.dimension == BUFFER && r.desc.width > 0 {
-                    r.desc.width as usize
-                } else {
-                    match r.backing {
-                        Backing::Committed(ref memory) => memory.layout.size(),
-                        _ => title_texture(this).map_or(65536, |(_, _, sz)| sz),
-                    }
-                };
+                let len = r.desc.width as usize;
                 if len > 0 {
                     crate::lsd_xray::gfx09_mark_dirty(ptr as usize, len, 1);
                 }
