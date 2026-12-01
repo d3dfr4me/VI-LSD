@@ -3881,7 +3881,9 @@ impl Shadow {
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).
     pub(crate) fn asked_ahead(&self) -> bool {
-        if crate::lsd_xray::stream05_on() && crate::lsd_xray::is_stream05(self.start) {
+        if (crate::lsd_xray::stream05_on() && crate::lsd_xray::is_stream05(self.start))
+            || crate::lsd_xray::gfx09_range_managed(self.start as usize, (self.start + self.len) as usize)
+        {
             return false;
         }
         let watched = self.watched.load(Ordering::Relaxed);
@@ -4897,8 +4899,17 @@ impl Shadow {
                 }
             }
         }
-        // Victory-LSD: Arena #2 (`stream05`, 0x05..0x08) direct lock-free generation pipeline.
-        if crate::lsd_xray::stream05_on() && crate::lsd_xray::is_stream05(self.start) {
+        // Victory-LSD: direct lock-free generation pipelines for Arena #2 (`stream05`)
+        // and Arena #3/#4/#5/#6 (`gfx09`).
+        let direct_gen: Option<fn(usize) -> u32> =
+            if crate::lsd_xray::stream05_on() && crate::lsd_xray::is_stream05(self.start) {
+                Some(crate::lsd_xray::s05_page_gen)
+            } else if crate::lsd_xray::gfx09_range_managed(from, to) {
+                Some(crate::lsd_xray::gfx09_page_gen)
+            } else {
+                None
+            };
+        if let Some(page_gen) = direct_gen {
             if self.has_pending.load(Ordering::Acquire)
                 && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
             {
@@ -4909,7 +4920,7 @@ impl Shadow {
             let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
             for p in from / PAGE..=last {
                 let taken = copied.pages.get(p - base).copied().unwrap_or(0);
-                if taken == 0 || taken != crate::lsd_xray::s05_page_gen(p) as u64 {
+                if taken == 0 || taken != page_gen(p) as u64 {
                     return false;
                 }
             }
@@ -4954,13 +4965,21 @@ impl Shadow {
                 }
             }
         }
+        let direct_gen: Option<fn(usize) -> u32> =
+            if crate::lsd_xray::stream05_on() && crate::lsd_xray::is_stream05(self.start) {
+                Some(crate::lsd_xray::s05_page_gen)
+            } else if crate::lsd_xray::gfx09_range_managed(from, to) {
+                Some(crate::lsd_xray::gfx09_page_gen)
+            } else {
+                None
+            };
         // Victory-LSD: on never-GPU-written shadows (static level geometry in
         // 0x05..0x08, read-only VB/IB/CBs in 0x09..), nothing on the card is
         // writing adjacent bytes inside the same 64 KiB `PAGE`. Expanding
         // sub-page refreshes to full 64 KiB `PAGE` boundaries (clamped to the
         // shadow) lets `copy_stale` stamp `copied.pages[p] = now`, eliminating
         // ~90k redundant `watch::writes` calls and ~5.9 GB / 15s of re-copies.
-        if (crate::lsd_xray::page_snap_on() || (crate::lsd_xray::stream05_on() && crate::lsd_xray::is_stream05(self.start)))
+        if (crate::lsd_xray::page_snap_on() || direct_gen.is_some())
             && !self.written.load(Ordering::Relaxed)
             && !self.has_pending.load(Ordering::Relaxed)
         {
@@ -4968,10 +4987,8 @@ impl Shadow {
             from = (from & !(PAGE - 1)).max(start);
             to = to.next_multiple_of(PAGE).min(end);
         }
-        // Victory-LSD: Arena #2 (`stream05`, 0x05..0x08) direct pipeline — never
-        // arms `watch.rs` PAGE_READONLY guards on `0x05..0x08` or its `0x01..0x04`
-        // CPU-heap aliases. Driven strictly by `XMemMapPhysicalPages` + DirectStorage.
-        if crate::lsd_xray::stream05_on() && crate::lsd_xray::is_stream05(self.start) {
+        // Victory-LSD: direct lock-free generation pipelines (`stream05` + `gfx09`).
+        if let Some(page_gen) = direct_gen {
             if crate::watch::soft().is_none() {
                 crate::watch::materialize(from, to - from);
             }
@@ -4983,7 +5000,7 @@ impl Shadow {
             {
                 let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 for p in from / PAGE..=last {
-                    let g = crate::lsd_xray::s05_page_gen(p) as u64;
+                    let g = page_gen(p) as u64;
                     let at = &mut copied.pages[p - base];
                     if *at != g {
                         if (p * PAGE).max(start) >= from && ((p + 1) * PAGE).min(end) <= to {

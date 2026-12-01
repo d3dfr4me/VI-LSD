@@ -202,6 +202,159 @@ pub(crate) fn s05_mark_dirty_with_aliases(at: usize, len: usize) {
 }
 
 // ---------------------------------------------------------------------------
+// Direct Arena #3/#4/#5/#6 (`gfx09`, 0x0900000000..0x09ffffffff) Pipeline
+// (`VICTORY_LSD_GFX09=1`)
+// ---------------------------------------------------------------------------
+// Driven by `grcBufferLock::Unlock` (`GAME+0x4e8abd0`), `ID3D12Resource::Unmap`,
+// and XMem/DirectStorage kernel write/remap hooks.
+// A 256 KiB lock-free `AtomicU32` per-64KiB-page generation table covers all
+// 4 GiB of `0x09..0x0a` (`65,536` pages) with O(1) lookup, zero mutexes, zero
+// `VirtualProtect`, and zero `GetWriteWatch`.
+
+pub fn gfx09_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_GFX09").is_some_and(|v| v != "0"))
+}
+
+pub(crate) const GFX09_BASE: usize = 0x09_0000_0000;
+pub(crate) const GFX09_END: usize = 0x0a_0000_0000;
+const GFX09_PAGE_SHIFT: usize = 16; // 64 KiB
+const GFX09_PAGES: usize = (GFX09_END - GFX09_BASE) >> GFX09_PAGE_SHIFT; // 65,536 pages = 256 KiB
+
+static GFX09_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0x8000_0002);
+// 0: unlock_calls, 1: unmap_calls, 2: kernel_calls, 3: dirty_pages
+static GFX09_STATS: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+thread_local! {
+    static TLS_UNLOCK_SUPPRESS_UNMAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline]
+pub(crate) fn gfx09_unlock_suppresses_unmap() -> bool {
+    TLS_UNLOCK_SUPPRESS_UNMAP.with(|c| c.get())
+}
+
+#[inline]
+fn gfx09_gens() -> &'static [std::sync::atomic::AtomicU32] {
+    static TABLE: OnceLock<Box<[std::sync::atomic::AtomicU32]>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        // Initialize every 64 KiB page to 0 ("not yet proven Unlock/Unmap-managed"):
+        // persistently-mapped `gfx09` buffers (e.g. Scaleform UI 0x09047c0000/0x09048e0000)
+        // never call `Unlock`/`Unmap`, so they stay at 0 and remain on `watch.rs`.
+        let mut v = Vec::with_capacity(GFX09_PAGES);
+        for _ in 0..GFX09_PAGES {
+            v.push(std::sync::atomic::AtomicU32::new(0));
+        }
+        v.into_boxed_slice()
+    })
+}
+
+#[inline]
+pub(crate) fn is_gfx09(va: u64) -> bool {
+    let a = va as usize;
+    a >= GFX09_BASE && a < GFX09_END
+}
+
+#[inline]
+pub(crate) fn gfx09_page_gen(abs_page: usize) -> u32 {
+    let base_page = GFX09_BASE >> GFX09_PAGE_SHIFT;
+    let idx = abs_page.wrapping_sub(base_page);
+    if idx < GFX09_PAGES {
+        gfx09_gens()[idx].load(Ordering::Acquire)
+    } else {
+        0
+    }
+}
+
+/// Returns `true` iff every 64 KiB page in `[start, end)` lies in `gfx09` AND has
+/// been proven `Unlock`/`Unmap`-managed (`gen != 0`).
+#[inline]
+pub(crate) fn gfx09_range_managed(start: usize, end: usize) -> bool {
+    if !gfx09_on() || start < GFX09_BASE || end > GFX09_END || start >= end {
+        return false;
+    }
+    let gens = gfx09_gens();
+    let first = (start - GFX09_BASE) >> GFX09_PAGE_SHIFT;
+    let last = (end - 1 - GFX09_BASE) >> GFX09_PAGE_SHIFT;
+    for p in first..=last {
+        if gens[p].load(Ordering::Acquire) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+pub(crate) fn gfx09_max_gen(start: usize, end: usize) -> u32 {
+    let a = start.max(GFX09_BASE);
+    let b = end.min(GFX09_END);
+    if a >= b {
+        return 0;
+    }
+    let gens = gfx09_gens();
+    let first = (a - GFX09_BASE) >> GFX09_PAGE_SHIFT;
+    let last = (b - 1 - GFX09_BASE) >> GFX09_PAGE_SHIFT;
+    let mut mx = 0u32;
+    for p in first..=last {
+        let g = gens[p].load(Ordering::Acquire);
+        if g > mx {
+            mx = g;
+        }
+    }
+    mx
+}
+
+/// Marks `[at, at + len)` dirty in `0x09..0x0a` (`gfx09`).
+/// `src`: 0 = Unlock, 1 = Unmap, 2 = kernel/remap.
+/// Only Unlock/Unmap (`src < 2`) graduate a page from `0` to managed (`>= 0x8000_0002`);
+/// kernel/remap (`src == 2`) only bumps already-managed pages.
+#[inline]
+pub(crate) fn gfx09_mark_dirty(at: usize, len: usize, src: usize) {
+    if !gfx09_on() || len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let a = at.max(GFX09_BASE);
+    let b = end.min(GFX09_END);
+    if a >= b {
+        return;
+    }
+    let mut epoch = GFX09_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    if epoch < 0x8000_0002 {
+        epoch = 0x8000_0002;
+        GFX09_EPOCH.store(epoch, Ordering::Release);
+    }
+    let gens = gfx09_gens();
+    let first = (a - GFX09_BASE) >> GFX09_PAGE_SHIFT;
+    let last = (b - 1 - GFX09_BASE) >> GFX09_PAGE_SHIFT;
+    let mut marked = 0u64;
+    if src < 2 {
+        for p in first..=last {
+            gens[p].store(epoch, Ordering::Release);
+        }
+        marked = (last - first + 1) as u64;
+    } else {
+        for p in first..=last {
+            if gens[p].load(Ordering::Acquire) != 0 {
+                gens[p].store(epoch, Ordering::Release);
+                marked += 1;
+            }
+        }
+    }
+    if marked > 0 {
+        if src < 3 {
+            GFX09_STATS[src].fetch_add(1, Ordering::Relaxed);
+        }
+        GFX09_STATS[3].fetch_add(marked, Ordering::Relaxed);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Ground-Truth Write-Churn & Guest Writer Probe (`VICTORY_LSD_WRITE_PROBE=1`)
 // ---------------------------------------------------------------------------
 // Zero overhead when off. When ON:
@@ -567,19 +720,45 @@ extern "C" fn lsd_grc_readback_copy_hook(rb: *const u8, cmd_list: usize) {
 }
 
 extern "C" fn lsd_grc_buf_unlock_hook(lock: *mut u8) {
+    let mut suppress_unmap = false;
     if !lock.is_null() {
         let read_only = unsafe { *lock.add(0x3c) };
+        let va = unsafe { *(lock as *const u64) };
+        let len = unsafe { *(lock.add(0x18) as *const u32) } as u64;
         if read_only != 0 {
-            let va = unsafe { *(lock as *const u64) };
-            let len = unsafe { *(lock.add(0x18) as *const u32) } as u64;
-            if va != 0 && len > 0 {
+            if exact_readback_on() && va != 0 && len > 0 {
                 register_readback_range(va, len, "GRC_UNLOCK_READ");
+            }
+            // Read-only lock: `Unlock` passes NULL pWrittenRange to `Unmap`, which
+            // must NOT be treated as a full-resource write!
+            suppress_unmap = true;
+        } else if gfx09_on() {
+            let res = unsafe { *(lock.add(0x10) as *const usize) };
+            let begin = unsafe { *(lock.add(0x20) as *const usize) };
+            let end = unsafe { *(lock.add(0x28) as *const usize) };
+            if res != 0 && end > begin {
+                // `Unlock` will forward exact `D3D12_RANGE { begin, end }` to `ID3D12Resource::Unmap`.
+                suppress_unmap = false;
+            } else {
+                // Either `m_Resource == NULL` (Unmap won't be called) or `end == 0`
+                // (`Unlock` would pass NULL to Unmap on the whole parent resource).
+                // Mark the exact locked sub-buffer `[va, va + len)` here and suppress `Unmap`.
+                if va != 0 && len > 0 {
+                    gfx09_mark_dirty(va as usize, len as usize, 0);
+                }
+                suppress_unmap = true;
             }
         }
     }
+    let prev = TLS_UNLOCK_SUPPRESS_UNMAP.with(|c| {
+        let p = c.get();
+        c.set(suppress_unmap);
+        p
+    });
     let orig_addr = ORIG_GRC_BUF_UNLOCK.load(Ordering::Relaxed) as usize;
     let orig: extern "C" fn(*mut u8) = unsafe { std::mem::transmute(orig_addr) };
     orig(lock);
+    TLS_UNLOCK_SUPPRESS_UNMAP.with(|c| c.set(prev));
 }
 
 fn install_readback_hooks(base: u64, size: u64) {
@@ -1065,7 +1244,7 @@ pub fn set_guest_image(base: u64, size: u64) {
     if ring_hook_on() {
         install_ring_hooks(base, size);
     }
-    if exact_readback_on() {
+    if exact_readback_on() || gfx09_on() {
         install_readback_hooks(base, size);
     }
 }
@@ -2052,6 +2231,17 @@ pub(crate) fn maybe_report() {
             arena_us[3] as f64 / 1000.0, arena_bytes[3] as f64 / (1024.0 * 1024.0), arena_calls[3],
             arena_us[4] as f64 / 1000.0,
         );
+        if gfx09_on() {
+            let g_ul = GFX09_STATS[0].swap(0, Ordering::Relaxed);
+            let g_um = GFX09_STATS[1].swap(0, Ordering::Relaxed);
+            let g_kn = GFX09_STATS[2].swap(0, Ordering::Relaxed);
+            let g_pg = GFX09_STATS[3].swap(0, Ordering::Relaxed);
+            tracing::info!(
+                target: "victory_gpu::host",
+                "[LSD-GFX09-15S] unlock={g_ul} unmap={g_um} kernel={g_kn} dirty_64k_pages={g_pg} ({:.1} MB)",
+                (g_pg * 65536) as f64 / (1024.0 * 1024.0),
+            );
+        }
         for (i, (va, len, wc, card, calls, bytes, us)) in rows.iter().take(12).enumerate() {
             let kind = match (*wc, *card) {
                 (true, true) => "WC+CARD",

@@ -2500,6 +2500,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
     crate::lsd_xray::s05_mark_dirty_with_aliases(at, len);
+    crate::lsd_xray::gfx09_mark_dirty(at, len, 2);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -2528,6 +2529,7 @@ pub struct KernelWrite(usize, usize);
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     crate::lsd_xray::s05_mark_dirty_with_aliases(at, len);
+    crate::lsd_xray::gfx09_mark_dirty(at, len, 2);
     // The kernel's write does not fault into the handler.
     materialize(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -2556,6 +2558,7 @@ impl Drop for KernelWrite {
             return;
         }
         crate::lsd_xray::s05_mark_dirty_with_aliases(self.0 * BLOCK, (self.1 - self.0) * BLOCK);
+        crate::lsd_xray::gfx09_mark_dirty(self.0 * BLOCK, (self.1 - self.0) * BLOCK, 2);
         let mut g = guards();
         if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
             g.kernel.swap_remove(i);
@@ -2615,6 +2618,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
         return;
     }
     crate::lsd_xray::s05_mark_dirty_with_aliases(at, len);
+    crate::lsd_xray::gfx09_mark_dirty(at, len, 2);
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
@@ -2646,10 +2650,12 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
 /// again - and are, the pages noted written, which also has the next check
 /// guard the new view ([`cover`]).
 pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
-    if crate::lsd_xray::stream05_on() {
+    if crate::lsd_xray::stream05_on() || crate::lsd_xray::gfx09_on() {
         for &(at, n) in &crate::inplace::views_of_section(section, offset, len) {
             if at >= crate::lsd_xray::S05_BASE && at < crate::lsd_xray::S05_END {
                 crate::lsd_xray::s05_mark_dirty(at, n);
+            } else if at >= crate::lsd_xray::GFX09_BASE && at < crate::lsd_xray::GFX09_END {
+                crate::lsd_xray::gfx09_mark_dirty(at, n, 2);
             }
         }
     }
@@ -2918,6 +2924,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::lsd_xray::s05_mark_dirty(at, len);
+    crate::lsd_xray::gfx09_mark_dirty(at, len, 2);
     if crate::lsd_xray::write_probe_on() && at >= 0x5_0000_0000 && at < 0x9_0000_0000 {
         crate::lsd_xray::s05_guard_add(10, len.div_ceil(BLOCK) as u64);
     }
@@ -2932,6 +2939,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::lsd_xray::s05_mark_dirty(at, len);
+    crate::lsd_xray::gfx09_mark_dirty(at, len, 2);
     crate::texback::remapped(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -3148,6 +3156,7 @@ pub fn title_memory_made_real(at: usize, len: usize) {
         return;
     }
     crate::lsd_xray::s05_mark_dirty(at, len);
+    crate::lsd_xray::gfx09_mark_dirty(at, len, 2);
     let mut g = guards();
     open(&mut g, at, at.saturating_add(len));
 }

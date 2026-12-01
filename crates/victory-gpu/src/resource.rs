@@ -4018,7 +4018,42 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
     }
     S_OK
 }
-extern "system" fn unmap(_: This, _sub: u32, _written: *const c_void) {}
+extern "system" fn unmap(this: This, _sub: u32, written: *const c_void) {
+    if crate::lsd_xray::gfx09_on() && !crate::lsd_xray::gfx09_unlock_suppresses_unmap() {
+        let r = resource(this);
+        let ptr = r.data();
+        if !ptr.is_null() && crate::lsd_xray::is_gfx09(ptr as u64) {
+            #[repr(C)]
+            struct D3D12Range {
+                begin: usize,
+                end: usize,
+            }
+            if written.is_null() {
+                let len = if r.desc.dimension == BUFFER && r.desc.width > 0 {
+                    r.desc.width as usize
+                } else {
+                    match r.backing {
+                        Backing::Committed(ref memory) => memory.layout.size(),
+                        _ => title_texture(this).map_or(65536, |(_, _, sz)| sz),
+                    }
+                };
+                if len > 0 {
+                    crate::lsd_xray::gfx09_mark_dirty(ptr as usize, len, 1);
+                }
+            } else {
+                // SAFETY: caller passed a valid `D3D12_RANGE` pointer per D3D12 ABI.
+                let range = unsafe { &*written.cast::<D3D12Range>() };
+                if range.end > range.begin {
+                    crate::lsd_xray::gfx09_mark_dirty(
+                        (ptr as usize).saturating_add(range.begin),
+                        range.end - range.begin,
+                        1,
+                    );
+                }
+            }
+        }
+    }
+}
 extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.

@@ -1492,10 +1492,14 @@ impl Staging {
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
         if !alone
-            && crate::lsd_xray::stream05_on()
-            && crate::lsd_xray::is_stream05(start as u64)
+            && ((crate::lsd_xray::stream05_on() && crate::lsd_xray::is_stream05(start as u64))
+                || crate::lsd_xray::gfx09_range_managed(start, start + size))
         {
-            let epoch = crate::lsd_xray::s05_max_gen(start, start + size) as u64;
+            let epoch = if crate::lsd_xray::is_stream05(start as u64) {
+                crate::lsd_xray::s05_max_gen(start, start + size) as u64
+            } else {
+                crate::lsd_xray::gfx09_max_gen(start, start + size) as u64
+            };
             let unwritten = last.asked != 0 && epoch == last.asked;
             last.asked = epoch;
             if !exact && unwritten {
