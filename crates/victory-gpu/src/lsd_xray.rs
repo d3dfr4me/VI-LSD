@@ -69,6 +69,348 @@ pub fn page_snap_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_PAGE_SNAP").is_some_and(|v| v != "0"))
 }
 
+// ---------------------------------------------------------------------------
+// Direct Arena #2 (`stream05`, 0x0500000000..0x08ffffffff) Pipeline
+// (`VICTORY_LSD_STREAM05=1`)
+// ---------------------------------------------------------------------------
+// Ground truth from alias-fault probe + disassembly of `game_scarlett_master.exe`:
+// - Direct CPU writes to `0x05..0x08` = 0.
+// - 100% of `BESIDE` invalidations (~37k/15s, ~4.3 GB/15s) came from CPU-only
+//   C++ metadata writes in Arena #1 (`0x01..0x04`) sharing 64 KiB physical
+//   pages with static streamed geometry (`GAME+0x4e9d2ae` `rmcDrawable::m_Flags`,
+//   `GAME+0x4e9d821` `grmModel::m_Flags`, `GAME+0x4dd1d87` `pgRef::Release`).
+// - Legitimate GPU-visible updates to `0x05..0x08` arrive ONLY via:
+//   1. `XMemMapPhysicalPages` / `XMemMapPhysicalPagesScatter` (`title_memory_remapped`, `views_mapped`)
+//   2. DirectStorage completions (`title_memory_written`)
+//
+// A 1 MiB lock-free `AtomicU32` per-64KiB-page generation table covers all
+// 16 GiB of Arena #2 (`262,144` pages) with O(1) lookup, zero mutexes, zero
+// `VirtualProtect`, and zero VEH page faults.
+
+pub fn stream05_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_STREAM05").is_some_and(|v| v != "0"))
+}
+
+pub(crate) const S05_BASE: usize = 0x05_0000_0000;
+pub(crate) const S05_END: usize = 0x09_0000_0000;
+const S05_PAGE_SHIFT: usize = 16; // 64 KiB
+const S05_PAGES: usize = (S05_END - S05_BASE) >> S05_PAGE_SHIFT; // 262,144 pages = 1 MiB
+
+static S05_EPOCH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(2);
+
+#[inline]
+fn s05_gens() -> &'static [std::sync::atomic::AtomicU32] {
+    static TABLE: OnceLock<Box<[std::sync::atomic::AtomicU32]>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        // Initialize every page to generation 1 so a fresh shadow (`copied.pages[p] == 0`)
+        // always uploads once on first use, then stays clean until remapped/written.
+        let mut v = Vec::with_capacity(S05_PAGES);
+        for _ in 0..S05_PAGES {
+            v.push(std::sync::atomic::AtomicU32::new(1));
+        }
+        v.into_boxed_slice()
+    })
+}
+
+#[inline]
+pub(crate) fn is_stream05(va: u64) -> bool {
+    let a = va as usize;
+    a >= S05_BASE && a < S05_END
+}
+
+/// Returns the current generation for an absolute 64 KiB page number (`va >> 16`)
+/// inside Arena #2 (`0x05..0x08`).
+#[inline]
+pub(crate) fn s05_page_gen(abs_page: usize) -> u32 {
+    let base_page = S05_BASE >> S05_PAGE_SHIFT;
+    let idx = abs_page.wrapping_sub(base_page);
+    if idx < S05_PAGES {
+        s05_gens()[idx].load(Ordering::Acquire)
+    } else {
+        1
+    }
+}
+
+/// Returns the maximum generation across `[start, end)` in Arena #2 (`0x05..0x08`).
+#[inline]
+pub(crate) fn s05_max_gen(start: usize, end: usize) -> u32 {
+    let a = start.max(S05_BASE);
+    let b = end.min(S05_END);
+    if a >= b {
+        return 1;
+    }
+    let gens = s05_gens();
+    let first = (a - S05_BASE) >> S05_PAGE_SHIFT;
+    let last = (b - 1 - S05_BASE) >> S05_PAGE_SHIFT;
+    let mut mx = 1u32;
+    for p in first..=last {
+        let g = gens[p].load(Ordering::Acquire);
+        if g > mx {
+            mx = g;
+        }
+    }
+    mx
+}
+
+/// Marks `[at, at + len)` dirty in Arena #2 (`0x05..0x08`) by stamping a fresh
+/// monotonic generation on each affected 64 KiB page.
+#[inline]
+pub(crate) fn s05_mark_dirty(at: usize, len: usize) {
+    if !stream05_on() || len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let a = at.max(S05_BASE);
+    let b = end.min(S05_END);
+    if a >= b {
+        return;
+    }
+    let mut epoch = S05_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    if epoch < 2 {
+        // Avoid 0 ("never copied") and 1 ("initial") on wrap.
+        epoch = S05_EPOCH.fetch_add(2, Ordering::AcqRel).wrapping_add(2);
+    }
+    let gens = s05_gens();
+    let first = (a - S05_BASE) >> S05_PAGE_SHIFT;
+    let last = (b - 1 - S05_BASE) >> S05_PAGE_SHIFT;
+    for p in first..=last {
+        gens[p].store(epoch, Ordering::Release);
+    }
+}
+
+/// Same as `s05_mark_dirty`, plus propagates DirectStorage writes made through
+/// Arena #1 (`0x01..0x04`) physical-page aliases into their `0x05..0x08` views.
+pub(crate) fn s05_mark_dirty_with_aliases(at: usize, len: usize) {
+    if !stream05_on() || len == 0 {
+        return;
+    }
+    s05_mark_dirty(at, len);
+    let end = at.saturating_add(len);
+    if at < S05_BASE && end > 0x01_0000_0000 {
+        // Check physical-page aliases of any 64 KiB page in Arena #1.
+        let mut cur = at & !0xffff;
+        while cur < end {
+            for alias in crate::inplace::pages_of(cur) {
+                if alias >= S05_BASE && alias < S05_END {
+                    s05_mark_dirty(alias, 1 << S05_PAGE_SHIFT);
+                }
+            }
+            cur = cur.saturating_add(1 << S05_PAGE_SHIFT);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ground-Truth Write-Churn & Guest Writer Probe (`VICTORY_LSD_WRITE_PROBE=1`)
+// ---------------------------------------------------------------------------
+// Zero overhead when off. When ON:
+// 1. In `watch.rs::guard()`, counts exact reasons `stream05` (0x05..0x09)
+//    blocks are reported written (clean_fast, unsettled, beside, prot_uncovered,
+//    foreign, left_alone, rests, newly_guarded, remapped).
+// 2. In `watch.rs::on_write()`, captures top guest RIPs faulting `stream05`.
+// 3. In `shadow.rs::copy_stale()`, counts `first` vs `again` pages/bytes for
+//    `stream05`, and arms rate-limited `PAGE_GUARD` probes on hot `gfx09` and
+//    `32b` (non-ring) buffers to capture their exact guest writer RIPs.
+
+pub fn write_probe_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        std::env::var("VICTORY_LSD_WRITE_PROBE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u8>().ok())
+            .unwrap_or(0)
+    })
+}
+
+pub fn write_probe_on() -> bool {
+    write_probe_mode() != 0
+}
+
+// 0=clean_fast, 1=unsettled, 2=beside, 3=prot_clean, 4=prot_covered,
+// 5=prot_uncovered, 6=foreign, 7=left_alone, 8=rests, 9=newly_guarded,
+// 10=remapped_blocks, 11=views_mapped
+static S05_GUARD_STAT: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+// 0=first_pages, 1=again_pages, 2=window_calls, 3=buf_calls, 4=first_bytes, 5=again_bytes
+static S05_STALE_STAT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+#[inline]
+pub(crate) fn s05_guard_add(idx: usize, n: u64) {
+    if idx < S05_GUARD_STAT.len() {
+        S05_GUARD_STAT[idx].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn s05_stale_add(first_pages: u64, again_pages: u64, is_window: bool, bytes: u64) {
+    S05_STALE_STAT[0].fetch_add(first_pages, Ordering::Relaxed);
+    S05_STALE_STAT[1].fetch_add(again_pages, Ordering::Relaxed);
+    S05_STALE_STAT[if is_window { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
+    if again_pages == 0 {
+        S05_STALE_STAT[4].fetch_add(bytes, Ordering::Relaxed);
+    } else {
+        S05_STALE_STAT[5].fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+fn s05_fault_sites() -> &'static Mutex<HashMap<(u64, u64), (u64, u64)>> {
+    static MAP: OnceLock<Mutex<HashMap<(u64, u64), (u64, u64)>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Called from `watch.rs::on_write` when `write_probe_on()` is true and a
+/// write fault hits `0x05_0000_0000..0x09_0000_0000`.
+pub(crate) fn record_s05_write_fault(rip: u64, fault_va: u64) {
+    if !write_probe_on() {
+        return;
+    }
+    let mut rva = to_guest_rva(rip).unwrap_or(0);
+    let mut caller = 0u64;
+    {
+        use windows_sys::Win32::System::Diagnostics::Debug::RtlCaptureStackBackTrace;
+        let mut frames = [std::ptr::null_mut(); 6];
+        let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+        for &f in &frames[..n] {
+            if let Some(g) = to_guest_rva(f as u64) {
+                if rva == 0 {
+                    rva = g;
+                } else if g != rva {
+                    caller = g;
+                    break;
+                }
+            }
+        }
+    }
+    if let Ok(mut map) = s05_fault_sites().try_lock() {
+        let e = map.entry((rva, caller)).or_insert((0, fault_va));
+        e.0 = e.0.saturating_add(1);
+    }
+}
+
+struct WriteProbeBuf {
+    len: u64,
+    arena: &'static str,
+    armed_count: u32,
+    last_arm_ms: u64,
+    writes: HashMap<(u64, u64), (u64, u64)>, // (rva, caller) -> (hits, sample_off)
+}
+
+fn write_probe_table() -> &'static Mutex<BTreeMap<u64, WriteProbeBuf>> {
+    static MAP: OnceLock<Mutex<BTreeMap<u64, WriteProbeBuf>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+static WRITE_PROBE_VEH_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+fn write_probe_now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+fn ensure_write_probe_veh() {
+    if WRITE_PROBE_VEH_INSTALLED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
+        EXCEPTION_POINTERS, RtlCaptureStackBackTrace,
+    };
+    const STATUS_GUARD_PAGE_VIOLATION: i32 = 0x8000_0001u32 as i32;
+
+    unsafe extern "system" fn on_write_guard(info: *mut EXCEPTION_POINTERS) -> i32 {
+        let rec = unsafe { &*(*info).ExceptionRecord };
+        if rec.ExceptionCode != STATUS_GUARD_PAGE_VIOLATION || rec.NumberParameters < 2 {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let access = rec.ExceptionInformation[0]; // 0=READ, 1=WRITE
+        let fault_va = rec.ExceptionInformation[1] as u64;
+        let rip = unsafe { (*(*info).ContextRecord).Rip };
+
+        // Only handle guard faults in our probed title-GPU arenas (never thread stacks!).
+        let in_probed_arena =
+            (fault_va >= 0x09_0000_0000 && fault_va < 0x09_9880_0000) || (fault_va >= 0x00_0c00_0000 && fault_va < 0x00_2000_0000);
+        if !in_probed_arena {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        if access == 1
+            && let Ok(mut map) = write_probe_table().try_lock()
+            && let Some((&buf_start, entry)) = map.range_mut(..=fault_va).next_back()
+            && fault_va < buf_start.saturating_add(entry.len)
+        {
+            let mut rva = to_guest_rva(rip);
+            let mut caller = 0u64;
+            let mut frames = [std::ptr::null_mut(); 6];
+            let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+            for &f in &frames[..n] {
+                if let Some(g) = to_guest_rva(f as u64) {
+                    if rva.is_none() {
+                        rva = Some(g);
+                    } else if Some(g) != rva {
+                        caller = g;
+                        break;
+                    }
+                }
+            }
+            if let Some(g) = rva {
+                let e = entry.writes.entry((g, caller)).or_insert((0, fault_va - buf_start));
+                e.0 = e.0.saturating_add(1);
+            }
+        }
+        // Always continue execution for guard faults we armed in probed GPU arenas.
+        EXCEPTION_CONTINUE_EXECUTION
+    }
+    unsafe {
+        AddVectoredExceptionHandler(1, Some(on_write_guard));
+    }
+}
+
+/// Rate-limited `PAGE_GUARD` write probe for `gfx09` and `32b` (non-ring) buffers.
+pub(crate) fn arm_write_probe(buf_start: u64, buf_len: u64, copy_from: usize, copy_to: usize, arena: &'static str) {
+    if write_probe_mode() < 2 || copy_from >= copy_to {
+        return;
+    }
+    ensure_write_probe_veh();
+    let now = write_probe_now_ms();
+    let should_arm = {
+        let Ok(mut map) = write_probe_table().try_lock() else {
+            return;
+        };
+        let e = map.entry(buf_start).or_insert_with(|| WriteProbeBuf {
+            len: buf_len,
+            arena,
+            armed_count: 0,
+            last_arm_ms: 0,
+            writes: HashMap::new(),
+        });
+        if e.armed_count >= 12 || now.saturating_sub(e.last_arm_ms) < 2000 {
+            false
+        } else {
+            e.armed_count += 1;
+            e.last_arm_ms = now;
+            true
+        }
+    };
+    if !should_arm {
+        return;
+    }
+    // Arm PAGE_GUARD on just the first 4 KiB page of the copied range.
+    let page = (copy_from & !0xfff) as *const std::ffi::c_void;
+    unsafe {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE, VirtualProtect, VirtualQuery,
+        };
+        let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        if VirtualQuery(page, &mut mbi, std::mem::size_of_val(&mbi)) != 0
+            && mbi.State == MEM_COMMIT
+            && (mbi.Protect & PAGE_GUARD) == 0
+            && (mbi.Protect & 0xff) == PAGE_READWRITE
+        {
+            let mut old = 0u32;
+            VirtualProtect(page, 4096, mbi.Protect | PAGE_GUARD, &mut old);
+        }
+    }
+}
+
 static READBACK_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static READBACK_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static READBACK_ALLOWED: AtomicU64 = AtomicU64::new(0);
@@ -1725,6 +2067,51 @@ pub(crate) fn maybe_report() {
                 *us as f64 / 1000.0,
                 *bytes as f64 / (1024.0 * 1024.0)
             );
+        }
+    }
+
+    // 5B. Ground-truth write-churn & guest writer probe dump (`VICTORY_LSD_WRITE_PROBE=1`)
+    if write_probe_on() {
+        let g: [u64; 12] = std::array::from_fn(|i| S05_GUARD_STAT[i].swap(0, Ordering::Relaxed));
+        let s: [u64; 6] = std::array::from_fn(|i| S05_STALE_STAT[i].swap(0, Ordering::Relaxed));
+        tracing::info!(
+            target: "victory_gpu::host",
+            "[LSD-WPROBE][S05-GUARD] clean_fast={} unsettled={} beside={} prot_clean={} prot_cov={} prot_UNCOV={} foreign={} left_alone={} RESTS={} new_guard={} remapped={} views_map={}",
+            g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10], g[11]
+        );
+        tracing::info!(
+            target: "victory_gpu::host",
+            "[LSD-WPROBE][S05-STALE] first_pg={} again_pg={} win_calls={} buf_calls={} first_MB={:.1} again_MB={:.1}",
+            s[0], s[1], s[2], s[3],
+            s[4] as f64 / (1024.0 * 1024.0),
+            s[5] as f64 / (1024.0 * 1024.0),
+        );
+        if let Ok(mut map) = s05_fault_sites().lock() {
+            let mut sites: Vec<((u64, u64), (u64, u64))> = map.drain().collect();
+            sites.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+            for (i, ((rva, caller), (hits, va))) in sites.iter().take(25).enumerate() {
+                tracing::info!(
+                    target: "victory_gpu::host",
+                    "[LSD-WPROBE][S05-FAULT #{:02}] hits={hits:<6} rip=GAME+{rva:#x} caller=GAME+{caller:#x} sample_va={va:#012x}",
+                    i + 1
+                );
+            }
+        }
+        if let Ok(map) = write_probe_table().lock() {
+            let mut rows: Vec<(&'static str, u64, u64, u64, u64, u64, u64)> = Vec::new();
+            for (&buf_start, e) in map.iter() {
+                for (&(rva, caller), &(hits, off)) in e.writes.iter() {
+                    rows.push((e.arena, buf_start, e.len, off, rva, caller, hits));
+                }
+            }
+            rows.sort_by(|a, b| b.6.cmp(&a.6));
+            for (i, (arena, va, len, off, rva, caller, hits)) in rows.iter().take(20).enumerate() {
+                tracing::info!(
+                    target: "victory_gpu::host",
+                    "[LSD-WPROBE][{arena:<5} #{:02}] buf={va:#012x} len={}KB off={off:#x} hits={hits:<4} rip=GAME+{rva:#x} caller=GAME+{caller:#x}",
+                    i + 1, len >> 10
+                );
+            }
         }
     }
 

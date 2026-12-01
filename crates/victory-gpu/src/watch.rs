@@ -2039,10 +2039,14 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // runtime's. Windows is asked with the lock not held (the range is, no
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
+    let s05_probe = crate::lsd_xray::write_probe_on() && start >= 0x5_0000_0000 && start < 0x9_0000_0000;
     let unsure: Vec<usize> = {
         let g = guards_timed();
         if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) && !unsettled(first, last) {
             // Nothing written, mapped or new since the range was last taken.
+            if s05_probe {
+                crate::lsd_xray::s05_guard_add(0, (last - first) as u64);
+            }
             #[cfg(feature = "diagnostics")]
             tally(3, 1);
             return Some(Vec::new());
@@ -2100,6 +2104,9 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         // block's page, and not settled yet: told as written, and left as it
         // is (`OPENING`).
         if unsettled(block, block + 1) {
+            if s05_probe {
+                crate::lsd_xray::s05_guard_add(1, 1);
+            }
             if let Some((from, to)) = run.take() {
                 protect(&mut g, from, to, &soft);
             }
@@ -2107,6 +2114,9 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         }
         // Told as written by this, and read by the caller after.
         if BESIDE.take(block) {
+            if s05_probe {
+                crate::lsd_xray::s05_guard_add(2, 1);
+            }
             put_count(block).store(0, std::sync::atomic::Ordering::Relaxed);
         }
         if g.protected.contains(block) {
@@ -2117,15 +2127,37 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
                 protect(&mut g, from, to, &soft);
             }
             if g.clean.contains(block) {
+                if s05_probe {
+                    crate::lsd_xray::s05_guard_add(3, 1);
+                }
                 continue;
             }
             if cover(&mut g, block, block + 1) {
                 g.clean.insert(block);
+                if s05_probe {
+                    crate::lsd_xray::s05_guard_add(4, 1);
+                }
+            } else if s05_probe {
+                crate::lsd_xray::s05_guard_add(5, 1);
             }
         } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+            if s05_probe {
+                crate::lsd_xray::s05_guard_add(9, 1);
+            }
             run = Some((run.map_or(block, |r| r.0), block + 1));
-        } else if let Some((from, to)) = run.take() {
-            protect(&mut g, from, to, &soft);
+        } else {
+            if s05_probe {
+                if g.foreign.contains(&block) {
+                    crate::lsd_xray::s05_guard_add(6, 1);
+                } else if g.left_alone(block) {
+                    crate::lsd_xray::s05_guard_add(7, 1);
+                } else if g.rests(block, rest) {
+                    crate::lsd_xray::s05_guard_add(8, 1);
+                }
+            }
+            if let Some((from, to)) = run.take() {
+                protect(&mut g, from, to, &soft);
+            }
         }
     }
     if let Some((from, to)) = run {
@@ -2467,6 +2499,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    crate::lsd_xray::s05_mark_dirty_with_aliases(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -2494,6 +2527,7 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    crate::lsd_xray::s05_mark_dirty_with_aliases(at, len);
     // The kernel's write does not fault into the handler.
     materialize(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -2521,6 +2555,7 @@ impl Drop for KernelWrite {
         if self.0 == self.1 {
             return;
         }
+        crate::lsd_xray::s05_mark_dirty_with_aliases(self.0 * BLOCK, (self.1 - self.0) * BLOCK);
         let mut g = guards();
         if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
             g.kernel.swap_remove(i);
@@ -2579,6 +2614,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    crate::lsd_xray::s05_mark_dirty_with_aliases(at, len);
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
@@ -2610,6 +2646,13 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
 /// again - and are, the pages noted written, which also has the next check
 /// guard the new view ([`cover`]).
 pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
+    if crate::lsd_xray::stream05_on() {
+        for &(at, n) in &crate::inplace::views_of_section(section, offset, len) {
+            if at >= crate::lsd_xray::S05_BASE && at < crate::lsd_xray::S05_END {
+                crate::lsd_xray::s05_mark_dirty(at, n);
+            }
+        }
+    }
     if !view_guard() {
         return;
     }
@@ -2618,6 +2661,9 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
     // that did not find this one yet.)
     if !ranges.iter().any(|&(at, n)| PROTECTED.any(at / BLOCK, (at + n).div_ceil(BLOCK))) {
         return;
+    }
+    if crate::lsd_xray::write_probe_on() {
+        crate::lsd_xray::s05_guard_add(11, 1);
     }
     // All of them, once one is guarded: another may have been made clean
     // since that look, relying on those that are opened here. And all
@@ -2871,6 +2917,10 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 /// neither guarded nor writable) and a kernel read into it fail, so the
 /// write access is given back.
 pub fn title_memory_remapped(at: usize, len: usize) {
+    crate::lsd_xray::s05_mark_dirty(at, len);
+    if crate::lsd_xray::write_probe_on() && at >= 0x5_0000_0000 && at < 0x9_0000_0000 {
+        crate::lsd_xray::s05_guard_add(10, len.div_ceil(BLOCK) as u64);
+    }
     crate::texback::remapped(at, len);
     open(&mut title_memory_changed(at, len), at, at.saturating_add(len));
 }
@@ -2881,6 +2931,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 /// before the unmapping would leave the address guarded, clean and known by
 /// its bits ([`PUBLISHED`]) with no view behind it.
 pub fn title_memory_unmapping(at: usize, len: usize) {
+    crate::lsd_xray::s05_mark_dirty(at, len);
     crate::texback::remapped(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -3096,6 +3147,7 @@ pub fn title_memory_made_real(at: usize, len: usize) {
     if len == 0 {
         return;
     }
+    crate::lsd_xray::s05_mark_dirty(at, len);
     let mut g = guards();
     open(&mut g, at, at.saturating_add(len));
 }
@@ -3155,6 +3207,13 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        if crate::lsd_xray::write_probe_on()
+            && at >= 0x01_0000_0000
+            && at < 0x05_0000_0000
+            && PROTECTED.any(block, block + 1)
+        {
+            crate::lsd_xray::record_s05_write_fault(r.ExceptionAddress as u64, at as u64);
+        }
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.

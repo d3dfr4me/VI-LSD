@@ -3881,6 +3881,9 @@ impl Shadow {
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).
     pub(crate) fn asked_ahead(&self) -> bool {
+        if crate::lsd_xray::stream05_on() && crate::lsd_xray::is_stream05(self.start) {
+            return false;
+        }
         let watched = self.watched.load(Ordering::Relaxed);
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
@@ -4894,6 +4897,24 @@ impl Shadow {
                 }
             }
         }
+        // Victory-LSD: Arena #2 (`stream05`, 0x05..0x08) direct lock-free generation pipeline.
+        if crate::lsd_xray::stream05_on() && crate::lsd_xray::is_stream05(self.start) {
+            if self.has_pending.load(Ordering::Acquire)
+                && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+            {
+                return false;
+            }
+            let base = start / PAGE;
+            let last = (to - 1) / PAGE;
+            let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+            for p in from / PAGE..=last {
+                let taken = copied.pages.get(p - base).copied().unwrap_or(0);
+                if taken == 0 || taken != crate::lsd_xray::s05_page_gen(p) as u64 {
+                    return false;
+                }
+            }
+            return true;
+        }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
         }
@@ -4939,13 +4960,47 @@ impl Shadow {
         // sub-page refreshes to full 64 KiB `PAGE` boundaries (clamped to the
         // shadow) lets `copy_stale` stamp `copied.pages[p] = now`, eliminating
         // ~90k redundant `watch::writes` calls and ~5.9 GB / 15s of re-copies.
-        if crate::lsd_xray::page_snap_on()
+        if (crate::lsd_xray::page_snap_on() || (crate::lsd_xray::stream05_on() && crate::lsd_xray::is_stream05(self.start)))
             && !self.written.load(Ordering::Relaxed)
             && !self.has_pending.load(Ordering::Relaxed)
         {
             let (start, end) = (self.start as usize, (self.start + self.len) as usize);
             from = (from & !(PAGE - 1)).max(start);
             to = to.next_multiple_of(PAGE).min(end);
+        }
+        // Victory-LSD: Arena #2 (`stream05`, 0x05..0x08) direct pipeline — never
+        // arms `watch.rs` PAGE_READONLY guards on `0x05..0x08` or its `0x01..0x04`
+        // CPU-heap aliases. Driven strictly by `XMemMapPhysicalPages` + DirectStorage.
+        if crate::lsd_xray::stream05_on() && crate::lsd_xray::is_stream05(self.start) {
+            if crate::watch::soft().is_none() {
+                crate::watch::materialize(from, to - from);
+            }
+            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+            let base = start / PAGE;
+            let last = (to - 1) / PAGE;
+            let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+            let mut run_start: Option<usize> = None;
+            {
+                let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                for p in from / PAGE..=last {
+                    let g = crate::lsd_xray::s05_page_gen(p) as u64;
+                    let at = &mut copied.pages[p - base];
+                    if *at != g {
+                        if (p * PAGE).max(start) >= from && ((p + 1) * PAGE).min(end) <= to {
+                            *at = g;
+                        }
+                        run_start.get_or_insert(p);
+                    } else if let Some(first) = run_start.take() {
+                        runs.push(((first * PAGE).max(from), (p * PAGE).min(to), false));
+                    }
+                }
+                if let Some(first) = run_start {
+                    runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), false));
+                }
+            }
+            let bytes = if runs.is_empty() { 0 } else { self.take_all(runs) };
+            self.refresh_check(from, to);
+            return bytes;
         }
         let xray = crate::lsd_xray::on();
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
@@ -5069,6 +5124,9 @@ impl Shadow {
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
+        let mut first_pg = 0u64;
+        let mut again_pg = 0u64;
+        let s05_probe = crate::lsd_xray::write_probe_on() && self.start >= 0x5_0000_0000 && self.start < 0x9_0000_0000;
         let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
             let write = match writes.peek() {
@@ -5089,6 +5147,13 @@ impl Shadow {
                 }
                 // Cut where pages taken before meet pages never taken.
                 let again = taken != 0;
+                if s05_probe {
+                    if again {
+                        again_pg += 1;
+                    } else {
+                        first_pg += 1;
+                    }
+                }
                 if again {
                     again_at.push((page, taken));
                 }
@@ -5108,7 +5173,19 @@ impl Shadow {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        let first_run = runs.first().map(|&(a, b, _)| (a, b));
         let bytes = self.take_all(runs);
+        if crate::lsd_xray::write_probe_on() && bytes > 0 {
+            if s05_probe {
+                crate::lsd_xray::s05_stale_add(first_pg, again_pg, self.window, bytes as u64);
+            } else if let Some((ra, rb)) = first_run {
+                if self.start >= 0x9_0000_0000 && self.start < 0x9_9880_0000 {
+                    crate::lsd_xray::arm_write_probe(self.start, self.len, ra, rb, "gfx09");
+                } else if self.is_giant_heap() {
+                    crate::lsd_xray::arm_write_probe(self.start, self.len, ra, rb, "32b");
+                }
+            }
+        }
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let ranged = &mut copied.ranges;

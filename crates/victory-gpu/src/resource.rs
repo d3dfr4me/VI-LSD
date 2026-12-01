@@ -3988,7 +3988,11 @@ extern "system" fn map(this: This, _sub: u32, read: *const c_void, out: *mut *mu
             end: usize,
         }
         let (is_read, sub_off, sub_len) = if read.is_null() {
-            (true, 0u64, r.desc.width.max(4096))
+            // RAGE calls Map(0, NULL, &ptr) on ~2,800 write-only buffers; genuine
+            // CPU readbacks are registered by `grcReadbackBuffer::CopyFromGpu`,
+            // `grcBuffer::Lock(read_only)`, `D3D12_HEAP_TYPE_READBACK`, or an
+            // explicit non-empty `pReadRange`.
+            (false, 0u64, 0u64)
         } else {
             // SAFETY: caller passed a valid `D3D12_RANGE` pointer per D3D12 ABI.
             let range = unsafe { &*read.cast::<D3D12Range>() };

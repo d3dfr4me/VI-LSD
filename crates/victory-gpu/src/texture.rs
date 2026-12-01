@@ -1492,6 +1492,16 @@ impl Staging {
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
         if !alone
+            && crate::lsd_xray::stream05_on()
+            && crate::lsd_xray::is_stream05(start as u64)
+        {
+            let epoch = crate::lsd_xray::s05_max_gen(start, start + size) as u64;
+            let unwritten = last.asked != 0 && epoch == last.asked;
+            last.asked = epoch;
+            if !exact && unwritten {
+                return 0;
+            }
+        } else if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
