@@ -473,7 +473,8 @@ pub(crate) fn sync_heaps() {
         // Those of the changed pages, made together at the end.
         let mut make: Vec<u32> = Vec::new();
         let began = std::time::Instant::now();
-        let taken = written.take(start as usize, end as usize);
+        let mirrored_end = (start + u64::from(mirrored_count) * step).min(end);
+        let taken = written.take(start as usize, mirrored_end as usize);
         spent[0] += since(began);
         let mut parts: Vec<(usize, usize)> = Vec::new();
         for (range_from, range_end) in taken {
@@ -1709,6 +1710,40 @@ pub(crate) fn evict_slots(resource: usize, slots: &[(usize, u32, bool)]) -> u64 
     n
 }
 
+/// Victory-LSD (`VICTORY_LSD_LOOSE_SLOT_EVICT=1`): clear `buffer_sweep` entries
+/// and unmake descriptor slots pointing to `LOOSE` shadow windows whose backing
+/// guest memory has been completely unmapped, releasing their `Arc<Shadow>` and
+/// `ID3D12Resource` COM refs so `shadow::let_go_unmapped` can reclaim them.
+#[cfg(windows)]
+pub(crate) fn evict_unmapped_buffer_slots(
+    dead_arcs: &std::collections::HashSet<usize>,
+    dead_raws: &std::collections::HashSet<usize>,
+) -> u64 {
+    if dead_arcs.is_empty() && dead_raws.is_empty() {
+        return 0;
+    }
+    let mut evicted = 0u64;
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heap, live while `SHADER_HEAPS` read lock is held.
+        let Some(Some(host)) = unsafe { &*(at as *const Heap) }.host.get() else {
+            continue;
+        };
+        let slots = {
+            let Ok(mut sweep) = host.buffer_sweep.try_lock() else {
+                continue;
+            };
+            sweep.evict_shadows(dead_arcs)
+        };
+        for slot in slots {
+            if host.evict_buffer_slot_if_raw(slot, dead_raws) {
+                evicted += 1;
+            }
+        }
+    }
+    evicted
+}
+
 /// Victory-LSD (`VICTORY_LSD_RAM_XRAY=1`): measures unique `LOOSE` sys-RAM
 /// windows pinned in `HostHeap::buffer_sweep`, plus how many bytes of those
 /// belong strictly to slots with `tabled_stamp != 0` (stale table-owned slots).
@@ -2156,7 +2191,15 @@ pub(crate) extern "system" fn create_heap(
         pending: Default::default(),
         #[cfg(windows)]
         written: (placed && visible)
-            .then(|| crate::watch::track(start as usize, size as usize, true))
+            .then(|| {
+                let watch_size = if let Some(step) = increment(desc.kind) {
+                    let lim = host::mirrored_limit(desc.kind == SAMPLERS, desc.count.max(1));
+                    (u64::from(lim) * u64::from(step)).min(size)
+                } else {
+                    size
+                };
+                crate::watch::track(start as usize, watch_size as usize, true)
+            })
             .flatten(),
     });
     #[cfg(windows)]

@@ -111,10 +111,14 @@ pub(crate) struct Shadow {
     wc: AtomicU8,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
-    /// Victory-LSD: highest `stream05` page generation at which every 64 KiB page
-    /// of this shadow was verified uploaded and clean (0 = not yet verified).
-    /// Enables 2 ns lock-free `nothing_new` without acquiring `self.copied.lock()`.
-    s05_clean_epoch: std::sync::atomic::AtomicU32,
+    /// Victory-LSD: exact per-page `stream05` copied generation (0 = not yet copied),
+    /// allocated only for `stream05` shadows. Enables exact 2 ns lock-free `lsd_push_skip`
+    /// and `nothing_new` without `self.copied.lock()` or `min_non_zero` epoch pinning.
+    copied_gens: Option<Box<[std::sync::atomic::AtomicU32]>>,
+    /// Victory-LSD: per-page bitmask of initially copied 64 KiB pages (for shadows <= 4 MiB)
+    /// and `copied_all` (for shadows > 4 MiB), enabling 2 ns lock-free `lsd_push_skip`.
+    copied_mask: AtomicU64,
+    copied_all: std::sync::atomic::AtomicBool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -412,7 +416,9 @@ pub(crate) struct LsdRamBreakdown {
     pub(crate) buf_inplace: u64,
     pub(crate) loose_cnt: u64,
     pub(crate) loose_bar: u64,
+    pub(crate) loose_bar_copied: u64,
     pub(crate) loose_sys: u64,
+    pub(crate) loose_idle_arc: u64,
     pub(crate) loose_4m: u64,
     pub(crate) loose_asked: u64,
     pub(crate) loose_pin_arc: u64,
@@ -473,6 +479,10 @@ pub(crate) fn lsd_ram_breakdown() -> LsdRamBreakdown {
             out.loose_cnt += 1;
             if s.mapped {
                 out.loose_bar += s.len;
+                if let Ok(c) = s.copied.try_lock() {
+                    let pages = c.pages.iter().filter(|&&t| t != 0).count() as u64;
+                    out.loose_bar_copied += (pages * PAGE as u64).min(s.len);
+                }
             } else if s.card.is_none() && s.place.is_none() {
                 out.loose_sys += s.len;
                 if (0x0500_0000_00..0x0900_0000_00).contains(&s.start) {
@@ -506,6 +516,9 @@ pub(crate) fn lsd_ram_breakdown() -> LsdRamBreakdown {
                 out.loose_mapped += mapped_bytes.min(s.len);
                 if Arc::strong_count(s) > 1 {
                     out.loose_pin_arc += s.len;
+                    if crate::host::long_ago(s.used.load(Ordering::Relaxed), 5_000, 16) {
+                        out.loose_idle_arc += s.len;
+                    }
                     if mapped_bytes == 0 {
                         out.loose_unmap_pin += s.len;
                     }
@@ -2087,6 +2100,13 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        work(0);
+        return;
+    }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
@@ -3751,12 +3771,16 @@ pub(crate) fn window_use() -> [u64; 8] {
 /// Victory-LSD (Hook #2): decommit private `VirtualAlloc` staging buffers for
 /// carded `BUFFERS` that have been idle for >= 2 s with no shader writes
 /// (`before.is_none()`), no pending dirty ranges, and not `changes_only` / giant heap.
+/// Victory-LSD (`VICTORY_LSD_STAGING_DECOMMIT=1`): opt-in `MEM_DECOMMIT` of idle
+/// read-only `Card::staging` buffers (`VICTORY_LSD_LAZY_STAGING=1`), marking
+/// `skipped_staging=true` so recommit repopulates from Guest RAM instead of zeros.
+fn staging_decommit_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_STAGING_DECOMMIT").is_some_and(|v| v == "1"))
+}
+
 fn trim_idle_staging() {
-    // Disabled MEM_DECOMMIT: decommitting an already-committed `Card::staging`
-    // buffer zero-fills its pages on recommit, corrupting partial refreshes of
-    // static face/character geometry. Keep lazy `MEM_RESERVE` on allocation only
-    // (direct-upload buffers never commit staging at all).
-    if true || !lazy_staging() {
+    if !lazy_staging() || !staging_decommit_on() {
         return;
     }
     let now = lazy_now_ms();
@@ -3811,6 +3835,7 @@ fn trim_idle_staging() {
                 windows_sys::Win32::System::Memory::MEM_DECOMMIT,
             );
         }
+        card.skipped_staging.store(true, Ordering::Release);
         card.valloc_was_decommitted.store(true, Ordering::Release);
         card.valloc_committed.store(false, Ordering::Release);
         LAZY_STAGING_COMMITTED_BYTES.fetch_sub(card.size, Ordering::Relaxed);
@@ -3837,9 +3862,71 @@ fn trim_idle_staging() {
     }
 }
 
+/// Victory-LSD (`VICTORY_LSD_LOOSE_IDLE_EVICT=1`): unmake descriptor slots
+/// (`buffer_sweep` / `kept`) pinning read-only `LOOSE` system-RAM windows that
+/// have been idle for `VICTORY_LSD_LOOSE_IDLE_S` seconds (default 8 s), so
+/// `let_go_idle` can actually reclaim the `~1.0-1.4 GB` of `sweep`-pinned
+/// `LOOSE` windows instead of leaving `evict=0 MB`.
+fn loose_idle_evict_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var_os("VICTORY_LSD_LOOSE_IDLE_EVICT")
+            .is_some_and(|v| v == "1")
+            .then(|| {
+                std::env::var("VICTORY_LSD_LOOSE_IDLE_S")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(8)
+                    .clamp(2, 120)
+                    * 1000
+            })
+    })
+}
+
 pub(crate) fn let_go_idle() {
     trim_idle_staging();
     const IDLE_FRAMES: u64 = 4;
+    if let Some(evict_ms) = loose_idle_evict_ms() {
+        use windows::core::Interface;
+        let (dead_arcs, dead_raws) = {
+            let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+            let mut arcs = std::collections::HashSet::new();
+            let mut raws = std::collections::HashSet::new();
+            for s in map.values() {
+                if !s.mapped
+                    && s.card.is_none()
+                    && s.place.is_none()
+                    && !s.written()
+                    && (Arc::strong_count(s) > 1 || crate::host::references(&s.buffer) > 1)
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), evict_ms, 16)
+                {
+                    arcs.insert(Arc::as_ptr(s) as usize);
+                    raws.insert(s.buffer.as_raw() as usize);
+                }
+            }
+            (arcs, raws)
+        };
+        if !dead_arcs.is_empty() {
+            let slots = crate::descriptor::evict_unmapped_buffer_slots(&dead_arcs, &dead_raws);
+            if slots > 0 {
+                static TOTAL_SLOTS: AtomicU64 = AtomicU64::new(0);
+                static LAST_LOG: AtomicU64 = AtomicU64::new(0);
+                let tot = TOTAL_SLOTS.fetch_add(slots, Ordering::Relaxed) + slots;
+                let now = lazy_now_ms();
+                let last = LAST_LOG.load(Ordering::Relaxed);
+                if now >= last + 15_000
+                    && LAST_LOG.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+                {
+                    tracing::info!(
+                        target: "victory_gpu::host",
+                        slots_evicted = tot,
+                        candidates = dead_arcs.len(),
+                        "[LSD-LOOSE-IDLE-EVICT] unmade idle LOOSE sys-RAM descriptor slots"
+                    );
+                }
+            }
+        }
+    }
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -3848,12 +3935,14 @@ pub(crate) fn let_go_idle() {
             return;
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let loose_evict = loose_slot_evict_on();
         let idle: Vec<(u64, u64)> = map
             .iter()
-            .filter(|(_, s)| {
+            .filter(|(key, s)| {
                 Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
+                    && (crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                        || (loose_evict && crate::inplace::shown_runs(key.0 as usize, key.1 as usize).is_empty()))
             })
             .map(|(key, _)| *key)
             .collect();
@@ -3874,10 +3963,42 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+/// Victory-LSD (`VICTORY_LSD_LOOSE_SLOT_EVICT=1`): when `let_go_unmapped` finds
+/// completely unmapped `LOOSE` windows still pinned by descriptor slots
+/// (`buffer_sweep` / `kept`), unmake those dead buffer slots so the windows can
+/// be reclaimed.
+fn loose_slot_evict_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_LOOSE_SLOT_EVICT").is_some_and(|v| v == "1"))
+}
+
 /// Phase 2A (`VICTORY_LSD_UNMAP_EVICT=1`): immediately retire `LOOSE` 4 MiB shadow
 /// windows overlapping unmapped guest ranges once ZERO bytes in the window remain
 /// mapped and no command list / descriptor slot references the buffer.
 pub(crate) fn let_go_unmapped(ranges: &[(u64, u64)]) -> (u64, u64) {
+    if loose_slot_evict_on() {
+        use windows::core::Interface;
+        let (dead_arcs, dead_raws) = {
+            let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+            let mut arcs = std::collections::HashSet::new();
+            let mut raws = std::collections::HashSet::new();
+            for &(start, end) in ranges {
+                for (key, s) in map.range((start.saturating_sub(WINDOW), 0)..(end, 0)) {
+                    if key.0 + key.1 > start
+                        && (Arc::strong_count(s) > 1 || crate::host::references(&s.buffer) > 1)
+                        && crate::inplace::shown_runs(key.0 as usize, key.1 as usize).is_empty()
+                    {
+                        arcs.insert(Arc::as_ptr(s) as usize);
+                        raws.insert(s.buffer.as_raw() as usize);
+                    }
+                }
+            }
+            (arcs, raws)
+        };
+        if !dead_arcs.is_empty() {
+            let _ = crate::descriptor::evict_unmapped_buffer_slots(&dead_arcs, &dead_raws);
+        }
+    }
     let gone: Vec<Arc<Shadow>> = {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         if map.is_empty() {
@@ -4023,6 +4144,86 @@ impl Shadow {
         shadow
     }
 
+    /// Victory-LSD: 2 ns lock-free check for whether `[address, address + len)` of
+    /// this `stream05` / `gfx09` shadow is already initially copied and push-managed,
+    /// so `HostList::defer_refresh` can skip emitting `Step::Refresh`.
+    #[inline]
+    pub(crate) fn lsd_push_skip(&self, address: usize, len: usize) -> bool {
+        if !crate::lsd_xray::push_refresh_on() || len == 0 {
+            return false;
+        }
+        if self.place.is_some() {
+            crate::lsd_xray::add_ps_prof(1);
+            return false;
+        }
+        if self.has_pending.load(Ordering::Acquire) {
+            crate::lsd_xray::add_ps_prof(3);
+            return false;
+        }
+        let start = self.start as usize;
+        let end = address.saturating_add(len).min((self.start + self.len) as usize);
+        if address < start || address >= end {
+            return false;
+        }
+        let base = start / PAGE;
+        let p0 = address / PAGE - base;
+        let p1 = end.div_ceil(PAGE) - base;
+        if let Some(ref gens) = self.copied_gens {
+            if crate::lsd_xray::is_stream05(self.start) {
+                if p1 > gens.len() {
+                    return false;
+                }
+                for idx in p0..p1 {
+                    let taken = gens[idx].load(Ordering::Acquire);
+                    if taken == 0 || taken != crate::lsd_xray::s05_page_gen(base + idx) {
+                        crate::lsd_xray::add_ps_prof(4);
+                        return false;
+                    }
+                }
+                crate::lsd_xray::add_ps_prof(0);
+                return true;
+            }
+            if crate::lsd_xray::gfx09_range_managed(address, end) {
+                let base4k = start >> 12;
+                let sp0 = (address >> 12) - base4k;
+                let sp1 = end.div_ceil(4096) - base4k;
+                if sp1 > gens.len() {
+                    return false;
+                }
+                for idx in sp0..sp1 {
+                    let taken = gens[idx].load(Ordering::Acquire);
+                    if taken == 0 || taken != crate::lsd_xray::gfx09_4k_gen(base4k + idx) {
+                        crate::lsd_xray::add_ps_prof(5);
+                        return false;
+                    }
+                }
+                crate::lsd_xray::add_ps_prof(0);
+                return true;
+            }
+        }
+        if self.written.load(Ordering::Relaxed) {
+            crate::lsd_xray::add_ps_prof(2);
+            return false;
+        }
+        if !crate::lsd_xray::is_gfx09(self.start) {
+            crate::lsd_xray::add_ps_prof(8);
+            return false;
+        }
+        if !crate::watch::gfx09_quiet_all_guarded(address, end) {
+            crate::lsd_xray::add_ps_prof(6);
+            return false;
+        }
+        let ok = if p1 <= 64 {
+            let count = p1 - p0;
+            let mask = if count == 64 { u64::MAX } else { ((1u64 << count) - 1) << p0 };
+            (self.copied_mask.load(Ordering::Acquire) & mask) == mask
+        } else {
+            self.copied_all.load(Ordering::Acquire)
+        };
+        crate::lsd_xray::add_ps_prof(if ok { 0 } else { 7 });
+        ok
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
@@ -4070,7 +4271,26 @@ impl Shadow {
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
-            s05_clean_epoch: std::sync::atomic::AtomicU32::new(0),
+            copied_gens: if crate::lsd_xray::stream05_on() && crate::lsd_xray::is_stream05(start) {
+                Some(
+                    (0..pages as usize)
+                        .map(|_| std::sync::atomic::AtomicU32::new(0))
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice(),
+                )
+            } else if crate::lsd_xray::gfx09_on() && start >= 0x09_0000_0000 && start < 0x0a_0000_0000 {
+                let pages_4k = ((start + len).div_ceil(4096) - start / 4096) as usize;
+                Some(
+                    (0..pages_4k)
+                        .map(|_| std::sync::atomic::AtomicU32::new(0))
+                        .collect::<Vec<_>>()
+                        .into_boxed_slice(),
+                )
+            } else {
+                None
+            },
+            copied_mask: AtomicU64::new(0),
+            copied_all: std::sync::atomic::AtomicBool::new(false),
             place: None,
         }
     }
@@ -4834,6 +5054,10 @@ impl Shadow {
                         && let Some(at) = copied.pages.get_mut(stale[i] - base)
                     {
                         *at = now;
+                        let idx = stale[i] - base;
+                        if idx < 64 {
+                            self.copied_mask.fetch_or(1u64 << idx, Ordering::Release);
+                        }
                     }
                 }
             }
@@ -4941,6 +5165,16 @@ impl Shadow {
             .copied()
             .filter(|&(a, e)| a < to && e > from)
             .collect();
+        // Victory-LSD: subtract ALL hooked direct ranges (`ring_range` + `grcFrameHeap` `h1..h5`),
+        // including interior holes in full-heap refreshes (`fh_trim_range` only trimmed ends).
+        if self.is_giant_heap() {
+            let (gb, gl) = crate::lsd_xray::giant_direct_ranges();
+            for &(rb, re) in &gb[..gl] {
+                if rb < to && re > from {
+                    busy.push((rb, re));
+                }
+            }
+        }
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
@@ -4979,86 +5213,97 @@ impl Shadow {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
-        let (mut from, mut to) = (address.max(start), (address + len).min(end));
+        let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
             return true;
         }
-        // Victory-LSD (Hook #1B): Region 3 of the 174 MiB heap is tracked
-        // authoritatively by the RAGE ring hook and flushed once per submission.
-        // Only apply to the 174 MiB buffer itself — never to LOOSE windows overlapping Region 3.
-        if self.is_giant_heap()
-            && let Some((rbase, rend)) = crate::lsd_xray::ring_range()
-        {
-            if from >= rbase && to <= rend {
-                crate::lsd_xray::add_ring_skipped_refresh();
+        // Victory-LSD: subtract ALL hooked direct ranges (`ring_range` + `grcFrameHeap` `h1..h5`),
+        // including interior holes in full-heap refreshes, and check each uncovered gap.
+        if self.is_giant_heap() {
+            let (gb, gl) = crate::lsd_xray::giant_direct_ranges();
+            if gl > 0 {
+                let mut at = from;
+                for &(rb, re) in &gb[..gl] {
+                    if re <= at {
+                        continue;
+                    }
+                    if rb >= to {
+                        break;
+                    }
+                    if at < rb && !self.nothing_new_uncovered(at, rb, start, j) {
+                        return false;
+                    }
+                    at = at.max(re);
+                    if at >= to {
+                        crate::lsd_xray::add_ring_skipped_refresh();
+                        return true;
+                    }
+                }
+                if at < to {
+                    return self.nothing_new_uncovered(at, to, start, j);
+                }
                 return true;
             }
-            if from < rend && to > rbase {
-                from = from.max(rend);
-                if from >= to {
-                    crate::lsd_xray::add_ring_skipped_refresh();
-                    return true;
-                }
-            }
         }
-        if self.is_giant_heap() {
-            match crate::lsd_xray::fh_trim_range(from, to) {
-                None => return true,
-                Some((nf, nt)) => {
-                    from = nf;
-                    to = nt;
-                }
-            }
-        }
-        // Victory-LSD: direct lock-free generation pipelines for Arena #2 (`stream05`)
-        // and Arena #3/#4/#5/#6 (`gfx09`).
+        self.nothing_new_uncovered(from, to, start, j)
+    }
+
+    #[inline]
+    fn nothing_new_uncovered(
+        &self,
+        from: usize,
+        to: usize,
+        start: usize,
+        j: Option<&crate::watch::JournalRef>,
+    ) -> bool {
+        // Victory-LSD: direct lock-free generation pipelines for Arena #2 (`stream05`, 64 KiB)
+        // and Arena #3/#4/#5/#6 (`gfx09`, 4 KiB).
         let is_s05 = crate::lsd_xray::stream05_on() && crate::lsd_xray::is_stream05(self.start);
-        let direct_gen: Option<fn(usize) -> u32> = if is_s05 {
-            Some(crate::lsd_xray::s05_page_gen)
-        } else if crate::lsd_xray::gfx09_range_managed(from, to) {
-            Some(crate::lsd_xray::gfx09_page_gen)
-        } else {
-            None
-        };
-        if let Some(page_gen) = direct_gen {
+        if is_s05 {
             if self.has_pending.load(Ordering::Acquire)
                 && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
             {
                 return false;
             }
-            if is_s05 {
-                let ce = self.s05_clean_epoch.load(Ordering::Acquire);
-                if ce != 0 && crate::lsd_xray::s05_max_gen(from, to) <= ce {
-                    return true;
+            if let Some(ref gens) = self.copied_gens {
+                let base = start / PAGE;
+                let last = (to - 1) / PAGE;
+                for p in from / PAGE..=last {
+                    let taken = gens.get(p - base).map_or(0, |a| a.load(Ordering::Acquire));
+                    if taken == 0 || taken != crate::lsd_xray::s05_page_gen(p) {
+                        return false;
+                    }
                 }
+                return true;
             }
             let base = start / PAGE;
             let last = (to - 1) / PAGE;
             let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
             for p in from / PAGE..=last {
                 let taken = copied.pages.get(p - base).copied().unwrap_or(0);
-                if taken == 0 || taken != page_gen(p) as u64 {
+                if taken == 0 || taken != crate::lsd_xray::s05_page_gen(p) as u64 {
                     return false;
                 }
             }
-            if is_s05 && !copied.pages.is_empty() {
-                let mut mx = 0u32;
-                let mut all_clean = true;
-                for (i, &taken) in copied.pages.iter().enumerate() {
-                    let g = page_gen(base + i);
-                    if taken == 0 || taken != g as u64 {
-                        all_clean = false;
-                        break;
-                    }
-                    if g > mx {
-                        mx = g;
-                    }
-                }
-                if all_clean && mx != 0 {
-                    self.s05_clean_epoch.store(mx, Ordering::Release);
-                }
-            }
             return true;
+        }
+        if crate::lsd_xray::gfx09_range_managed(from, to) {
+            if self.has_pending.load(Ordering::Acquire)
+                && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+            {
+                return false;
+            }
+            if let Some(ref gens) = self.copied_gens {
+                let base4k = start >> 12;
+                let last4k = (to - 1) >> 12;
+                for sp in (from >> 12)..=last4k {
+                    let taken = gens.get(sp - base4k).map_or(0, |a| a.load(Ordering::Acquire));
+                    if taken == 0 || taken != crate::lsd_xray::gfx09_4k_gen(sp) {
+                        return false;
+                    }
+                }
+                return true;
+            }
         }
         if !matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED) {
             return false;
@@ -5108,14 +5353,79 @@ impl Shadow {
                 }
             }
         }
-        let (direct_gen, is_gfx09_direct): (Option<fn(usize) -> u32>, bool) =
-            if crate::lsd_xray::stream05_on() && crate::lsd_xray::is_stream05(self.start) {
-                (Some(crate::lsd_xray::s05_page_gen), false)
-            } else if crate::lsd_xray::gfx09_range_managed(from, to) {
-                (Some(crate::lsd_xray::gfx09_page_gen), true)
-            } else {
-                (None, false)
-            };
+        let is_s05_direct = crate::lsd_xray::stream05_on() && crate::lsd_xray::is_stream05(self.start);
+        let is_gfx09_direct = !is_s05_direct && crate::lsd_xray::gfx09_range_managed(from, to);
+        // Victory-LSD: direct 4 KiB lock-free generation pipeline for `gfx09`.
+        // Isolated from `copied.pages` (64 KiB `watch.rs` state) so co-located ungraduated
+        // 4 KiB pages on the same 64 KiB page remain 100% watched by `GetWriteWatch`.
+        if is_gfx09_direct
+            && let Some(ref gens) = self.copied_gens
+        {
+            let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+            if !self.written.load(Ordering::Relaxed) && !self.has_pending.load(Ordering::Relaxed) {
+                from = (from & !4095).max(start);
+                to = to.next_multiple_of(4096).min(end);
+            }
+            if crate::watch::soft().is_none() {
+                crate::watch::materialize(from, to - from);
+            }
+            let base4k = start >> 12;
+            let base64 = start / PAGE;
+            let last4k = (to - 1) >> 12;
+            let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+            let mut run_start: Option<usize> = None;
+            let mut run_end: usize = 0;
+            {
+                let _guard = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                for sp in (from >> 12)..=last4k {
+                    let g = crate::lsd_xray::gfx09_4k_gen(sp);
+                    let idx = sp - base4k;
+                    if idx >= gens.len() {
+                        continue;
+                    }
+                    let old = gens[idx].load(Ordering::Acquire);
+                    if old != g {
+                        let lo = (sp << 12).max(from);
+                        let hi = ((sp + 1) << 12).min(to);
+                        if (sp << 12).max(start) >= from && ((sp + 1) << 12).min(end) <= to {
+                            gens[idx].store(g, Ordering::Release);
+                            let idx64 = (sp >> 4).saturating_sub(base64);
+                            if idx64 < 64 {
+                                self.copied_mask.fetch_or(1u64 << idx64, Ordering::Release);
+                            } else {
+                                self.copied_all.store(true, Ordering::Release);
+                            }
+                        }
+                        if lo < hi {
+                            if let Some(s) = run_start {
+                                if lo == run_end {
+                                    run_end = hi;
+                                } else {
+                                    runs.push((s, run_end, false));
+                                    run_start = Some(lo);
+                                    run_end = hi;
+                                }
+                            } else {
+                                run_start = Some(lo);
+                                run_end = hi;
+                            }
+                        }
+                    }
+                }
+                if let Some(s) = run_start {
+                    runs.push((s, run_end, false));
+                }
+            }
+            if runs.is_empty() {
+                return 0;
+            }
+            return self.take_all(runs);
+        }
+        let direct_gen: Option<fn(usize) -> u32> = if is_s05_direct {
+            Some(crate::lsd_xray::s05_page_gen)
+        } else {
+            None
+        };
         // Victory-LSD: on never-GPU-written shadows (static level geometry in
         // 0x05..0x08, read-only VB/IB/CBs in 0x09..), nothing on the card is
         // writing adjacent bytes inside the same 64 KiB `PAGE`. Expanding
@@ -5167,38 +5477,31 @@ impl Shadow {
                     if old != g {
                         if (p * PAGE).max(start) >= from && ((p + 1) * PAGE).min(end) <= to {
                             *at = g;
-                        }
-                        if is_gfx09_direct && old != 0 {
-                            // 4 KiB sub-page dirty filtering for `gfx09` `Unmap`:
-                            // only copy 4 KiB sub-pages actually unmapped since `old`.
-                            let old32 = old as u32;
-                            let sp_first = ((p * PAGE).max(from)) >> 12;
-                            let sp_last = (((p + 1) * PAGE).min(to) - 1) >> 12;
-                            for sp in sp_first..=sp_last {
-                                let sg = crate::lsd_xray::gfx09_4k_gen(sp);
-                                if (sg.wrapping_sub(old32) as i32) > 0 {
-                                    push_span(
-                                        &mut runs,
-                                        &mut run_start,
-                                        &mut run_end,
-                                        (sp << 12).max(from),
-                                        ((sp + 1) << 12).min(to),
-                                    );
-                                }
+                            let idx = p - base;
+                            if let Some(ref gens) = self.copied_gens {
+                                gens[idx].store(g as u32, Ordering::Release);
                             }
-                        } else {
-                            push_span(
-                                &mut runs,
-                                &mut run_start,
-                                &mut run_end,
-                                (p * PAGE).max(from),
-                                ((p + 1) * PAGE).min(to),
-                            );
+                            if idx < 64 {
+                                self.copied_mask.fetch_or(1u64 << idx, Ordering::Release);
+                            }
                         }
+                        push_span(
+                            &mut runs,
+                            &mut run_start,
+                            &mut run_end,
+                            (p * PAGE).max(from),
+                            ((p + 1) * PAGE).min(to),
+                        );
                     }
                 }
                 if let Some(s) = run_start {
                     runs.push((s, run_end, false));
+                }
+                if copied.pages.len() > 64
+                    && !self.copied_all.load(Ordering::Relaxed)
+                    && copied.pages.iter().all(|&v| v != 0)
+                {
+                    self.copied_all.store(true, Ordering::Release);
                 }
             }
             let bytes = if runs.is_empty() { 0 } else { self.take_all(runs) };
@@ -5347,6 +5650,10 @@ impl Shadow {
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
                 if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
                     *at = now;
+                    let idx = page - base;
+                    if idx < 64 {
+                        self.copied_mask.fetch_or(1u64 << idx, Ordering::Release);
+                    }
                 }
                 // Cut where pages taken before meet pages never taken.
                 let again = taken != 0;
@@ -6530,8 +6837,22 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
     BUFFERS.read().unwrap_or_else(|e| e.into_inner())
 }
 
+const LSD_SMALL_BUF_CAP: u64 = 4 << 20;
+static MAX_LSD_BUF_LEN: AtomicU64 = AtomicU64::new(0);
+static LARGE_LSD_BUFFERS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
+
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    if start >= 0x05_0000_0000 && start < 0x0a_0000_0000 {
+        if len > LSD_SMALL_BUF_CAP {
+            LARGE_LSD_BUFFERS
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((start, start + len, resource));
+        } else {
+            MAX_LSD_BUF_LEN.fetch_max(len, Ordering::Relaxed);
+        }
+    }
     buffers().insert(
         (start, resource),
         Entry {
@@ -6541,8 +6862,157 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
     );
 }
 
+/// Victory-LSD: drain push-based dirty ranges from `stream05` (`XMemMapPhysicalPages`
+/// / DirectStorage) and `gfx09` (`Unlock` / `Unmap` / quiet-guard unguards) once per
+/// submission and update any overlapping live `Shadow`s directly.
+pub(crate) fn flush_lsd_push_dirty() {
+    let mut raw_ranges = crate::lsd_xray::lsd_drain_push_dirty();
+    if raw_ranges.is_empty() {
+        return;
+    }
+    // Sort and coalesce overlapping/adjacent dirty ranges first.
+    raw_ranges.sort_unstable_by_key(|&(a, _)| a);
+    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(raw_ranges.len());
+    for (a, b) in raw_ranges {
+        if let Some(last) = ranges.last_mut()
+            && a <= last.1
+        {
+            last.1 = last.1.max(b);
+        } else {
+            ranges.push((a, b));
+        }
+    }
+    let mut by_shadow: std::collections::HashMap<usize, (Arc<Shadow>, Vec<(usize, usize)>)> =
+        std::collections::HashMap::new();
+    let mut record_hit = |shadow: &Arc<Shadow>, a: usize, b: usize| {
+        if shadow.place.is_some()
+            || shadow.written.load(Ordering::Relaxed)
+            || shadow.has_pending.load(Ordering::Acquire)
+        {
+            return;
+        }
+        if shadow.copied_mask.load(Ordering::Acquire) == 0 && !shadow.copied_all.load(Ordering::Acquire) {
+            return;
+        }
+        let lo = a.max(shadow.start as usize);
+        let hi = b.min((shadow.start + shadow.len) as usize);
+        if lo >= hi {
+            return;
+        }
+        let key = Arc::as_ptr(shadow) as usize;
+        let entry = by_shadow
+            .entry(key)
+            .or_insert_with(|| (shadow.clone(), Vec::with_capacity(2)));
+        if let Some(last) = entry.1.last_mut()
+            && lo <= last.1.saturating_add(65536)
+        {
+            last.0 = last.0.min(lo);
+            last.1 = last.1.max(hi);
+        } else {
+            entry.1.push((lo, hi));
+        }
+    };
+    let max_buf = MAX_LSD_BUF_LEN.load(Ordering::Relaxed);
+    {
+        let map = buffers_read();
+        if max_buf > 0 {
+            for &(a, b) in &ranges {
+                let lo_key = (a as u64).saturating_sub(max_buf);
+                for (&(start, _), entry) in map.range((lo_key, 0)..(b as u64, usize::MAX)) {
+                    if entry.end <= a as u64 {
+                        continue;
+                    }
+                    if start >= b as u64 {
+                        break;
+                    }
+                    if let Some(shadow) = &entry.shadow {
+                        record_hit(shadow, a, b);
+                    }
+                }
+            }
+        }
+        let large = LARGE_LSD_BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+        if !large.is_empty() {
+            for &(start, end, resource) in large.iter() {
+                if let Some(entry) = map.get(&(start, resource))
+                    && let Some(shadow) = &entry.shadow
+                {
+                    for &(a, b) in &ranges {
+                        if (a as u64) < end && (b as u64) > start {
+                            record_hit(shadow, a, b);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let max_win = unsized_window().max(WINDOW);
+        for &(a, b) in &ranges {
+            let lo_key = (a as u64).saturating_sub(max_win);
+            for (&(start, len), shadow) in map.range((lo_key, 0)..(b as u64, u64::MAX)) {
+                if start + len <= a as u64 {
+                    continue;
+                }
+                if start >= b as u64 {
+                    break;
+                }
+                record_hit(shadow, a, b);
+            }
+        }
+    }
+    {
+        let exact = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+        if !exact.1.is_empty() {
+            for &(a, b) in &ranges {
+                let lo_key = (a as u64).saturating_sub(64 << 20);
+                for (&(start, len), (shadow, _)) in exact.1.range((lo_key, 0)..(b as u64, u64::MAX)) {
+                    if start + len <= a as u64 {
+                        continue;
+                    }
+                    if start >= b as u64 {
+                        break;
+                    }
+                    record_hit(shadow, a, b);
+                }
+            }
+        }
+    }
+    if by_shadow.is_empty() {
+        return;
+    }
+    let hits: Vec<(Arc<Shadow>, Vec<(usize, usize)>)> = by_shadow.into_values().collect();
+    if hits.len() == 1 {
+        let (s, spans) = &hits[0];
+        for &(lo, hi) in spans {
+            s.update(lo, hi - lo);
+        }
+    } else {
+        wide_each(hits.len(), move |i| {
+            let (s, spans) = &hits[i];
+            for &(lo, hi) in spans {
+                s.update(lo, hi - lo);
+            }
+        });
+    }
+}
+
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
+    if start >= 0x05_0000_0000 && start < 0x0a_0000_0000 {
+        let has = LARGE_LSD_BUFFERS
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|&(_, _, r)| r == resource);
+        if has {
+            LARGE_LSD_BUFFERS
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|&(_, _, r)| r != resource);
+        }
+    }
     buffers().remove(&(start, resource));
 }
 

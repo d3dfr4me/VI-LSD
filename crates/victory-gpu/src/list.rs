@@ -335,7 +335,16 @@ pub(crate) fn lazy_list_host() -> bool {
 
 #[cfg(windows)]
 fn idle_most_count() -> usize {
-    if lazy_list_host() { 64 } else { IDLE_MOST.0 }
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        if let Some(n) = std::env::var("VICTORY_LSD_IDLE_LIST_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+        {
+            return n.clamp(16, IDLE_MOST.0);
+        }
+        if lazy_list_host() { 64 } else { IDLE_MOST.0 }
+    })
 }
 
 /// Returns an unsubmitted `HostList` (e.g. from an abandoned `thin::Recording`)
@@ -872,7 +881,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         }
     }
     #[cfg(windows)]
-    with_state(this, |host, state| {
+    with_state_on(host_list_held(this), this, |host, state| {
         host.reset();
         state.reset(pipeline);
     });
@@ -961,10 +970,12 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
-/// Victory-LSD (`VICTORY_LSD_SMART_BARRIERS=0|1|2`):
+/// Victory-LSD (`VICTORY_LSD_SMART_BARRIERS=0|1|2|3`):
 /// - `0`: off (always global NULL UAV barrier)
 /// - `1`: full (skip pure read->read; keep RAW/WAR/split barriers; scope BUF & TEX UAV barriers)
 /// - `2`: same skip rules as `1`, always emit global NULL UAV barrier (diagnostic)
+/// - `3`: `1` + skip acquire-only (`SyncBefore=NONE, AccessBefore=NO_ACCESS`) and skip non-UAV
+///   texture transitions (handled by Victory's texture state tracker instead of global NULL UAV)
 #[cfg(windows)]
 #[inline]
 pub(super) fn smart_barriers_mode() -> u8 {
@@ -1080,6 +1091,7 @@ pub(super) fn plan_barrier_groups(count: u32, groups: *const u8) -> GroupBarrier
         return GroupBarrierPlan::Global;
     }
     let force_global = mode == 2;
+    let smart_v2 = mode >= 3;
     use windows::core::Interface;
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_BARRIER_GROUP, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
@@ -1088,6 +1100,7 @@ pub(super) fn plan_barrier_groups(count: u32, groups: *const u8) -> GroupBarrier
     const READ_ONLY_ACCESS: u32 =
         0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x10000 | 0x8000_0000;
     const ACCESS_UAV: u32 = 0x10;
+    const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
     // SAFETY: `groups` points to `count` valid `D3D12_BARRIER_GROUP` structs passed by the title.
     let slice = unsafe { std::slice::from_raw_parts(groups.cast::<D3D12_BARRIER_GROUP>(), count as usize) };
     let mut res = [0u64; 8];
@@ -1121,6 +1134,9 @@ pub(super) fn plan_barrier_groups(count: u32, groups: *const u8) -> GroupBarrier
                         let sync_a = b.SyncAfter.0 as u32;
                         let acc_b = b.AccessBefore.0 as u32;
                         let acc_a = b.AccessAfter.0 as u32;
+                        if smart_v2 && sync_b == 0 && acc_b == ACCESS_NO_ACCESS {
+                            continue;
+                        }
                         // Keep RAW (write before), WAR (write after), and split release barriers.
                         let write_b = acc_b == 0 || (acc_b & !READ_ONLY_ACCESS) != 0;
                         let write_a = acc_a == 0 || (acc_a & !READ_ONLY_ACCESS) != 0;
@@ -1139,6 +1155,9 @@ pub(super) fn plan_barrier_groups(count: u32, groups: *const u8) -> GroupBarrier
                         let sync_a = b.SyncAfter.0 as u32;
                         let acc_b = b.AccessBefore.0 as u32;
                         let acc_a = b.AccessAfter.0 as u32;
+                        if smart_v2 && sync_b == 0 && acc_b == ACCESS_NO_ACCESS {
+                            continue;
+                        }
                         // Keep RAW (including COPY_DEST), WAR (->UAV/write), and split release barriers
                         // as per-resource scoped UAV barriers.
                         let write_b = acc_b == 0 || (acc_b & !READ_ONLY_ACCESS) != 0;
@@ -1161,6 +1180,9 @@ pub(super) fn plan_barrier_groups(count: u32, groups: *const u8) -> GroupBarrier
                         let sync_a = b.SyncAfter.0 as u32;
                         let acc_b = b.AccessBefore.0 as u32;
                         let acc_a = b.AccessAfter.0 as u32;
+                        if smart_v2 && sync_b == 0 && acc_b == ACCESS_NO_ACCESS {
+                            continue;
+                        }
                         let write_b = acc_b == 0 || (acc_b & !READ_ONLY_ACCESS) != 0;
                         let write_a = acc_a == 0 || (acc_a & !READ_ONLY_ACCESS) != 0;
                         if (sync_b != 0 && write_b) || (sync_a != 0 && write_a) {
@@ -1169,6 +1191,13 @@ pub(super) fn plan_barrier_groups(count: u32, groups: *const u8) -> GroupBarrier
                             // (UAV in AccessBefore or AccessAfter); passing a non-UAV RT/DSV texture
                             // to a named UAV_BARRIER fails Close() with E_INVALIDARG (0x80070057).
                             let is_uav = (acc_b & ACCESS_UAV) != 0 || (acc_a & ACCESS_UAV) != 0;
+                            // Victory-LSD (`VICTORY_LSD_SMART_BARRIERS=3`): non-UAV, non-COMMON
+                            // texture transitions (e.g. RTV->SRV, DSV->SRV) are already handled by
+                            // Victory's texture state tracker — don't escalate them to a global
+                            // NULL UAV pipeline flush.
+                            if smart_v2 && !is_uav && acc_b != 0 && acc_a != 0 {
+                                continue;
+                            }
                             note_barrier_xray(1, sync_b, sync_a, acc_b, acc_a, raw != 0 && is_uav);
                             if force_global || !is_uav || !push_res(raw) {
                                 global = true;
@@ -2028,14 +2057,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
             with_state(this, |_, state| state.copied());
             return;
         }
-        list.defer(move || {
-            if crate::texture::committed(src as *const u8, len)
-                && crate::texture::committed(dst as *const u8, len)
-            {
-                // SAFETY: both ranges are committed title memory.
-                unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, len) };
-            }
-        });
+        list.defer_copy(dst as *mut u8, src as *const u8, len);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, src, len);
