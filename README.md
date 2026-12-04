@@ -1,5 +1,10 @@
 # Victory-LSD (Low Spec Demon)
 
+> [!WARNING]
+> **Mangled screen on start?** Try restarting. If it keeps happening, [open an issue](https://github.com/d3dfr4me/VI-LSD/issues) with your specs (GPU, VRAM, CPU, RAM, Windows version and driver version).
+>
+> This repo is meant to run on **NVIDIA GPUs**, but its aggressive optimizations might break things on untested hardware.
+
 **Victory-LSD** (*Low Spec Demon*) is a heavily optimized performance and stability fork of an older stable base of `trustno1-coder/VIctory-NVIDIA` (`9ce3cf9`), built specifically to run on **low-spec PCs** (8 GB VRAM / 16 GB system RAM / 6-core CPUs) without OOMs, TDRs, or runaway paging stalls.
 
 > [!IMPORTANT]
