@@ -2772,6 +2772,27 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 /// fifth of the budget is free; the PC's memory of the CPU's side is saved.
 /// Copies already made, or turned down for room, keep their two sides or
 /// stay in the PC's memory.
+/// `VICTORY_LSD_WC_INPLACE=1`: open `WC+HOST` buffers that miss VRAM directly
+/// in place (`OpenExistingHeapFromAddress1`) instead of copying L0 RAM -> L0 RAM.
+fn wc_inplace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_WC_INPLACE").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_LSD_WC_INPLACE_MIN_KB=<kb>`: open loose `WC` windows `>= <kb> KiB`
+/// directly in place *before* `window_mapped_for` (ReBAR), keeping small and
+/// cached windows in fast GDDR6 VRAM while zero-copying large WC streaming rings.
+fn wc_inplace_min_bytes() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_LSD_WC_INPLACE_MIN_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            << 10
+    })
+}
+
 fn wc_bar() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WC_BAR").is_some_and(|v| v == "1"))
@@ -6865,7 +6886,14 @@ pub(crate) fn register(resource: usize, start: u64, len: u64) {
 /// Victory-LSD: drain push-based dirty ranges from `stream05` (`XMemMapPhysicalPages`
 /// / DirectStorage) and `gfx09` (`Unlock` / `Unmap` / quiet-guard unguards) once per
 /// submission and update any overlapping live `Shadow`s directly.
+///
+/// NOTE (2026-12-02 A/B): flattening/parallelizing `wide_each` across individual spans
+/// of the same `Shadow` (and tightening the 64 KiB coalesce gap to 4 KiB) gave no
+/// speedup (`steps` 15.70 -> 15.53 ms) because `Shadow::update_free` serializes per
+/// shadow on `self.copied.lock()`. Don't retry span-flattening without lock-free `copied`.
 pub(crate) fn flush_lsd_push_dirty() {
+    let xray = crate::lsd_xray::on();
+    let t0 = xray.then(std::time::Instant::now);
     let mut raw_ranges = crate::lsd_xray::lsd_drain_push_dirty();
     if raw_ranges.is_empty() {
         return;
@@ -6882,6 +6910,7 @@ pub(crate) fn flush_lsd_push_dirty() {
             ranges.push((a, b));
         }
     }
+    let t1 = xray.then(std::time::Instant::now);
     let mut by_shadow: std::collections::HashMap<usize, (Arc<Shadow>, Vec<(usize, usize)>)> =
         std::collections::HashMap::new();
     let mut record_hit = |shadow: &Arc<Shadow>, a: usize, b: usize| {
@@ -6934,11 +6963,16 @@ pub(crate) fn flush_lsd_push_dirty() {
         let large = LARGE_LSD_BUFFERS.read().unwrap_or_else(|e| e.into_inner());
         if !large.is_empty() {
             for &(start, end, resource) in large.iter() {
-                if let Some(entry) = map.get(&(start, resource))
-                    && let Some(shadow) = &entry.shadow
-                {
-                    for &(a, b) in &ranges {
-                        if (a as u64) < end && (b as u64) > start {
+                // Binary search sorted `ranges` for first range with `b > start`.
+                let i = ranges.partition_point(|&(_, b)| (b as u64) <= start);
+                if i < ranges.len() && (ranges[i].0 as u64) < end {
+                    if let Some(entry) = map.get(&(start, resource))
+                        && let Some(shadow) = &entry.shadow
+                    {
+                        for &(a, b) in &ranges[i..] {
+                            if (a as u64) >= end {
+                                break;
+                            }
                             record_hit(shadow, a, b);
                         }
                     }
@@ -6962,7 +6996,7 @@ pub(crate) fn flush_lsd_push_dirty() {
             }
         }
     }
-    {
+    if EXACT_NONEMPTY.load(Ordering::Acquire) {
         let exact = EXACT.lock().unwrap_or_else(|e| e.into_inner());
         if !exact.1.is_empty() {
             for &(a, b) in &ranges {
@@ -6979,22 +7013,46 @@ pub(crate) fn flush_lsd_push_dirty() {
             }
         }
     }
-    if by_shadow.is_empty() {
-        return;
-    }
-    let hits: Vec<(Arc<Shadow>, Vec<(usize, usize)>)> = by_shadow.into_values().collect();
-    if hits.len() == 1 {
-        let (s, spans) = &hits[0];
-        for &(lo, hi) in spans {
-            s.update(lo, hi - lo);
-        }
-    } else {
-        wide_each(hits.len(), move |i| {
-            let (s, spans) = &hits[i];
+    let t2 = xray.then(std::time::Instant::now);
+    let hit_cnt = by_shadow.len() as u64;
+    if !by_shadow.is_empty() {
+        let hits: Vec<(Arc<Shadow>, Vec<(usize, usize)>)> = by_shadow.into_values().collect();
+        if hits.len() == 1 {
+            let (s, spans) = &hits[0];
             for &(lo, hi) in spans {
                 s.update(lo, hi - lo);
             }
-        });
+        } else {
+            wide_each(hits.len(), move |i| {
+                let (s, spans) = &hits[i];
+                for &(lo, hi) in spans {
+                    s.update(lo, hi - lo);
+                }
+            });
+        }
+    }
+    if let (Some(t0), Some(t1), Some(t2)) = (t0, t1, t2) {
+        static PD: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+        static PD_LAST: AtomicU64 = AtomicU64::new(0);
+        PD[0].fetch_add(1, Ordering::Relaxed);
+        PD[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+        PD[2].fetch_add(hit_cnt, Ordering::Relaxed);
+        PD[3].fetch_add((t1 - t0).as_nanos() as u64, Ordering::Relaxed);
+        PD[4].fetch_add((t2 - t1).as_nanos() as u64, Ordering::Relaxed);
+        PD[5].fetch_add(t2.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let now = crate::host::now_ms();
+        let last = PD_LAST.load(Ordering::Relaxed);
+        if now >= last + 15_000 && PD_LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            let v: [u64; 6] = std::array::from_fn(|i| PD[i].swap(0, Ordering::Relaxed));
+            tracing::info!(
+                target: "victory_gpu::host",
+                "[LSD-PUSH-15S] calls={} ranges={} hits={} | drain_sort={:.1}ms lookup={:.1}ms update={:.1}ms",
+                v[0], v[1], v[2],
+                v[3] as f64 / 1e6,
+                v[4] as f64 / 1e6,
+                v[5] as f64 / 1e6,
+            );
+        }
     }
 }
 
@@ -7296,6 +7354,24 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                 (on_card, data, Some(card))
             }
         } else {
+            if wc_inplace()
+                && is_write_combined(key.0, len)
+                && let Some(placed) = crate::inplace::place_for_wc(key.0, len, false)
+            {
+                static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 8 || n.is_power_of_two() {
+                    tracing::info!(
+                        target: "victory_gpu::host",
+                        n,
+                        start = format_args!("{:#x}", key.0),
+                        len_kb = len >> 10,
+                        "[LSD-WC-INPLACE] opened WC+HOST buffer directly in place (zero-copy)"
+                    );
+                }
+                entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+                return entry.shadow.clone();
+            }
             let (buffer, data) = host()?.shared_buffer(size)?;
             crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
             (buffer, data, None)
@@ -7625,6 +7701,20 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
+    // Selective WC in-place before ReBAR (`VICTORY_LSD_WC_INPLACE_MIN_KB`):
+    // zero-copy large write-once WC streaming rings while keeping small/cached
+    // windows in fast ReBAR GDDR6 VRAM.
+    let wc_min = wc_inplace_min_bytes();
+    if wc_min > 0
+        && len >= wc_min
+        && is_write_combined(start, len)
+        && let Some(placed) = crate::inplace::place_for_wc(start, len, true)
+    {
+        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        return Some(shadow);
+    }
     // One buffer in the card's memory, filled by the CPU through the bus.
     if let Some((buffer, data)) = window_mapped_for(len) {
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
@@ -7638,11 +7728,25 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
+    // With room for windows on the card (`window_card_most`): shaders get a
+    // buffer there, and a shared_buffer is the CPU's side. Otherwise (L0 HOST
+    // fallback), open WC windows directly in place (`VICTORY_LSD_WC_INPLACE=1`)
+    // so we never copy L0 guest RAM -> L0 host RAM, while keeping all VRAM/ReBAR
+    // windows in fast GDDR6!
+    let on_card = window_card_for(len);
+    if on_card.is_none()
+        && wc_inplace()
+        && is_write_combined(start, len)
+        && let Some(placed) = crate::inplace::place_for_wc(start, len, true)
+    {
+        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        return Some(shadow);
+    }
     let (buffer, data) = host()?.shared_buffer(len)?;
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
-    // With room for windows on the card (`window_card_most`): shaders get a
-    // buffer there, and the one just made is the CPU's side.
-    let (buffer, card) = match window_card_for(len) {
+    let (buffer, card) = match on_card {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
@@ -7650,8 +7754,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 valloc_base: 0,
                 valloc_committed: AtomicBool::new(false),
                 valloc_was_decommitted: AtomicBool::new(false),
-            before_made: AtomicBool::new(false),
-            skipped_staging: AtomicBool::new(false),
+                before_made: AtomicBool::new(false),
+                skipped_staging: AtomicBool::new(false),
                 valloc_lock: Mutex::new(()),
                 last_dirty_ms: AtomicU64::new(0),
                 before: Mutex::default(),
@@ -7688,6 +7792,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
 /// bytes), each with the asking that last took it; and the askings so far.
 #[allow(clippy::type_complexity)]
 static EXACT: Mutex<(u64, BTreeMap<(u64, u64), (Arc<Shadow>, u64)>)> = Mutex::new((0, BTreeMap::new()));
+static EXACT_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Since the last frame line: askings for such copies, and copies made.
 static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -7741,6 +7846,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
     map.insert((address, len), (shadow.clone(), now));
+    EXACT_NONEMPTY.store(true, Ordering::Release);
     EXACT_STATS[1].fetch_add(1, Ordering::Relaxed);
     OWN_MADE.fetch_add(1, Ordering::Relaxed);
     Some(shadow)

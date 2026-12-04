@@ -145,6 +145,27 @@ pub(super) fn prepare_upscaler(image: &mut PreparedImage, mode: Mode) -> Result<
     Ok(())
 }
 
+/// Victory-LSD (`VICTORY_LSD_TEMPORAL_SCALE=<0.25..=1.0>`): patch only the
+/// title's own temporal upscaler (`CS_TAA2_Resolve`) scene scale (`TEMPORAL_SCALE`,
+/// stock 2/3 = 720p on Series S) without switching to the FidelityFX path.
+pub(super) fn prepare_temporal_scale(image: &mut PreparedImage, scale: f32) -> Result<()> {
+    ensure!(
+        image.original_hash.to_hex().as_str() == RETAIL_BUILD,
+        "temporal scale patch is only known for the retail build {RETAIL_BUILD}"
+    );
+    ensure!(
+        (0.25..=1.0).contains(&scale) && scale.is_finite(),
+        "VICTORY_LSD_TEMPORAL_SCALE must be in 0.25..=1.0 (got {scale})"
+    );
+    let temporal = f32::from_le_bytes(*field::<4>(image, TEMPORAL_SCALE)?);
+    ensure!(
+        temporal == 2.0 / 3.0 || temporal == 1.0,
+        "unexpected temporal scene scale {temporal}"
+    );
+    *field::<4>(image, TEMPORAL_SCALE)? = scale.to_le_bytes();
+    Ok(())
+}
+
 fn field<const N: usize>(image: &mut PreparedImage, rva: u32) -> Result<&mut [u8; N]> {
     let offset = image.info.rva_to_file_offset(rva).context("display profile field missing")? as usize;
     image

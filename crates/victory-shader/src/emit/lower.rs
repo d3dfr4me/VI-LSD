@@ -352,6 +352,13 @@ struct Lower<'a> {
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
     exchange: Option<(u32, bool, Vec<bool>)>,
+    /// Double-buffered exchange slots (8 dwords/console wave = 2 banks of 4) so back-to-back
+    /// exchanges in the same DXIL block ping-pong banks and elide the trailing WAR `group_sync`
+    /// until block exit or bank reuse.
+    exchange_pingpong: bool,
+    /// Pending deferred WAR `group_sync` for `(dxil_block, bank_used)` when `exchange_pingpong`
+    /// is enabled.
+    exchange_dirty: Option<(usize, u32)>,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -1484,6 +1491,19 @@ pub fn dyn_mesh_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_DYN_MESH").is_some_and(|v| v != "0"))
 }
 
+static DYN_MESH_TOTAL: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static DYN_MESH_MATCHED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Returns `(matched, total)` counts for `VICTORY_LSD_DYN_MESH=1` mesh shaders translated so far.
+pub fn dyn_mesh_stats() -> (usize, usize) {
+    (
+        DYN_MESH_MATCHED.load(std::sync::atomic::Ordering::Relaxed),
+        DYN_MESH_TOTAL.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
 /// Recover `(pred_block, v_val, p_val)` for a mesh shader's
 /// `s_sendmsg(MSG_GS_ALLOC_REQ)` when `pred_block` dominates all exports,
 /// is not inside any loop, and defines/dominates both vertex and primitive
@@ -1560,27 +1580,43 @@ fn find_dyn_mesh_counts(
     if !has_exp {
         return None;
     }
-    // Trace `m0 = v | (p << 12)` backwards inside `alloc_b`.
+    // Trace `m0 = v | (p << 12)` backwards in `alloc_b` and its dominating blocks.
     let m0_val = p.blocks[alloc_b].insts[alloc_i].read(Reg::S(crate::ir::M0))?;
-    let find_def_in_alloc = |val: Value| -> Option<&crate::ir::Inst> {
-        p.blocks[alloc_b]
+    let find_def_dom = |val: Value| -> Option<&crate::ir::Inst> {
+        if let Some(ins) = p.blocks[alloc_b]
             .insts[..alloc_i]
             .iter()
             .rev()
             .find(|ins| ins.writes.iter().any(|&(_, dv)| dv == val))
+        {
+            return Some(ins);
+        }
+        let mut b = alloc_b;
+        while idom[b] != b && idom[b] != usize::MAX {
+            b = idom[b];
+            if let Some(ins) = p.blocks[b]
+                .insts
+                .iter()
+                .rev()
+                .find(|ins| ins.writes.iter().any(|&(_, dv)| dv == val))
+            {
+                return Some(ins);
+            }
+        }
+        None
     };
-    let mov_inst = find_def_in_alloc(m0_val)?;
+    let mov_inst = find_def_dom(m0_val)?;
     if mov_inst.name() != "s_mov_b32" || mov_inst.reads.len() != 1 {
         return None;
     }
     let packed_val = mov_inst.reads[0].1;
-    let or_inst = find_def_in_alloc(packed_val)?;
+    let or_inst = find_def_dom(packed_val)?;
     if or_inst.name() != "s_or_b32" || or_inst.reads.len() != 2 {
         return None;
     }
     let (u0, u1) = (or_inst.reads[0].1, or_inst.reads[1].1);
     let extract_lshl12 = |val: Value| -> Option<Value> {
-        let ins = find_def_in_alloc(val)?;
+        let ins = find_def_dom(val)?;
         if ins.name() == "s_lshl_b32"
             && ins.reads.len() == 1
             && matches!(ins.fields, Fields::Sop { ref src, .. } if matches!(src[1], Operand::Const(140)))
@@ -1592,24 +1628,22 @@ fn find_dyn_mesh_counts(
     };
     let (v_val, p_val) = if let Some(pv) = extract_lshl12(u0) {
         (u1, pv)
-    } else if let Some(pv) = extract_lshl12(u1) {
-        (u0, pv)
     } else {
-        return None;
+        let pv = extract_lshl12(u1)?;
+        (u0, pv)
     };
     // Verify both `v_val` and `p_val` are defined in blocks that dominate `pred_b`.
     let def_block = |val: Value| -> Option<usize> {
-        for &b in order {
-            if p.blocks[b].phis.iter().any(|phi| phi.value == val)
-                || p.blocks[b]
-                    .insts
-                    .iter()
-                    .any(|ins| ins.writes.iter().any(|&(_, dv)| dv == val))
-            {
-                return Some(b);
-            }
-        }
-        None
+        order
+            .iter()
+            .find(|&&b| {
+                p.blocks[b].phis.iter().any(|phi| phi.value == val)
+                    || p.blocks[b]
+                        .insts
+                        .iter()
+                        .any(|ins| ins.writes.iter().any(|&(_, dv)| dv == val))
+            })
+            .copied()
     };
     let vb = def_block(v_val)?;
     let pb = def_block(p_val)?;
@@ -1639,7 +1673,15 @@ pub(super) fn host_rdna() -> u32 {
     if let Some(bits) = TEST_RDNA.get() {
         return bits;
     }
-    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) { super::rdna_float() } else { 0 }
+    static FAST_FLOAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let fast_float = *FAST_FLOAT.get_or_init(|| {
+        std::env::var_os("VICTORY_LSD_FAST_FLOAT").is_some_and(|v| v == "1")
+    });
+    if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) || fast_float {
+        super::rdna_float()
+    } else {
+        0
+    }
 }
 
 /// The refusal of a first half of an interpolation whose result is read
@@ -1917,6 +1959,7 @@ impl<'a> Lower<'a> {
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        let mut exchange_pingpong = false;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // console lanes in a group of several host waves: the LDS dword of `wave_base`'s counter
@@ -2017,9 +2060,18 @@ impl<'a> Lower<'a> {
                             split_lds = s.lds_dwords > 0 && group > 32;
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
-                                // numbers go through two exchange dwords past the program's LDS
+                                // numbers go through exchange dwords per console wave past the
+                                // program's LDS. Prefer 8 dwords/wave (2 ping-pong banks of 4)
+                                // when it fits in host LDS so back-to-back exchanges in the same
+                                // block need only 1 barrier each; fall back to 4 dwords/wave.
+                                let waves = group.div_ceil(64);
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                if s.lds_dwords + 8 * waves <= HOST_LDS_DWORDS {
+                                    s.lds_dwords += 8 * waves;
+                                    exchange_pingpong = true;
+                                } else {
+                                    s.lds_dwords += 4 * waves;
+                                }
                             }
                         }
                     }
@@ -2166,6 +2218,10 @@ impl<'a> Lower<'a> {
             }
             if dyn_mesh_on() {
                 mesh_dyn = find_dyn_mesh_counts(p, &order, &index, &idom);
+                DYN_MESH_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if mesh_dyn.is_some() {
+                    DYN_MESH_MATCHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         }
         Lower {
@@ -2253,6 +2309,8 @@ impl<'a> Lower<'a> {
                 _ => Default::default(),
             },
             exchange,
+            exchange_pingpong,
+            exchange_dirty: None,
             clane: None,
             pair: None,
             halves,
@@ -2754,8 +2812,7 @@ impl<'a> Lower<'a> {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
             }
-            let (lo0, lo1) = self.exchange_halves(self.cur, r_lo)?;
-            let (hi0, hi1) = self.exchange_halves(self.cur, r_hi)?;
+            let ((lo0, lo1), (hi0, hi1)) = self.exchange_halves_two(self.cur, r_lo, r_hi)?;
             let c = self.cur;
             let d0 = self
                 .s
@@ -3014,9 +3071,11 @@ impl<'a> Lower<'a> {
                 self.emit_dyn_mesh_counts(v_val, p_val)
                     .map_err(|w| unsupported(0, w))?;
             }
+            self.flush_exchange_dirty();
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
         }
+        self.flush_exchange_dirty();
         self.fill_phis()?;
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
@@ -4947,9 +5006,48 @@ impl<'a> Lower<'a> {
 
     /// A group barrier with an LDS fence in `block`.
     fn group_sync(&mut self, block: usize) {
+        if self.exchange_dirty.is_some_and(|(blk, _)| blk == block) {
+            self.exchange_dirty = None;
+        }
         let mode = self.s.m.i32(meeting_mode());
         let void = self.s.t.void;
         self.s.op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+    }
+
+    /// Emits any deferred trailing WAR `group_sync` for ping-ponged wave64 exchanges.
+    fn flush_exchange_dirty(&mut self) {
+        if let Some((blk, _)) = self.exchange_dirty.take() {
+            self.group_sync(blk);
+        }
+    }
+
+    /// Picks the exchange bank (`0` or `1`) and base LDS dword for an exchange in `at`,
+    /// flushing any deferred WAR sync from another block first.
+    fn exchange_bank_base(&mut self, at: usize, slot: u32) -> (V, u32, bool) {
+        let use_pp = self.exchange_pingpong && at == self.cur;
+        let bank = if use_pp {
+            match self.exchange_dirty {
+                Some((blk, last_bank)) if blk == at => 1 - last_bank,
+                Some(_) => {
+                    self.flush_exchange_dirty();
+                    0
+                }
+                None => 0,
+            }
+        } else {
+            if self.exchange_dirty.is_some() {
+                self.flush_exchange_dirty();
+            }
+            0
+        };
+        let pair = self.exchange_pair(slot);
+        let base = if bank == 0 {
+            pair
+        } else {
+            let four = self.s.m.i32(4);
+            self.s.m.bin(at, Bin::Add, pair, four)
+        };
+        (base, bank, use_pp)
     }
 
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
@@ -4982,8 +5080,7 @@ impl<'a> Lower<'a> {
             }
             return Ok(self.exchange_pairs(&[mine])[0]);
         }
-        // the pair of dwords of this thread's console wave: its half's, then both
-        let pair = self.exchange_pair(slot);
+        let (pair, bank, use_pp) = self.exchange_bank_base(at, slot);
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
@@ -4998,13 +5095,80 @@ impl<'a> Lower<'a> {
         let p1 = self.s.m.element(at, lds, k1);
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
-        // the slots are written again only after every thread read them
-        self.group_sync(at);
+        // With 2-bank ping-pong, defer the trailing WAR sync to the next exchange (which uses
+        // the alternate bank before syncing) or block exit.
+        if use_pp {
+            self.exchange_dirty = Some((at, bank));
+        } else {
+            self.group_sync(at);
+        }
         Ok((lo, hi))
     }
 
-    /// The first of the two exchange dwords of this thread's console wave (made in the entry
-    /// block): a group of several console waves has a pair for each.
+    /// Exchanges two independent values `(a, b)` across the two 32-lane halves of a console
+    /// wave64 using 4 LDS dwords per bank (1 barrier per back-to-back exchange with ping-pong).
+    fn exchange_halves_two(&mut self, at: usize, a: V, b: V) -> Result<((V, V), (V, V)), Why> {
+        let Some((slot, small, _)) = self.exchange.as_ref().map(|(x, y, _)| (*x, *y, ())) else {
+            let z = self.s.m.i32(0);
+            return Ok(((a, z), (b, z)));
+        };
+        if small {
+            let z = self.s.m.i32(0);
+            return Ok(((a, z), (b, z)));
+        }
+        if self.local {
+            let cl = self.console_lane();
+            let (k32, z) = (self.s.m.i32(32), self.s.m.i32(0));
+            let upper = self.s.m.cmp(at, pred::IUGE, cl, k32);
+            let lo_a = self.s.m.select(at, upper, z, a);
+            let hi_a = self.s.m.select(at, upper, a, z);
+            let lo_b = self.s.m.select(at, upper, z, b);
+            let hi_b = self.s.m.select(at, upper, b, z);
+            return Ok(((lo_a, hi_a), (lo_b, hi_b)));
+        }
+        if self.pairs.is_some() {
+            if at != self.cur {
+                return Err("a lane mask exchanged after its block, in a group of several console waves");
+            }
+            let both = self.exchange_pairs(&[a, b]);
+            return Ok((both[0], both[1]));
+        }
+        let (pair, bank, use_pp) = self.exchange_bank_base(at, slot);
+        let cl = self.console_lane();
+        let five = self.s.m.i32(5);
+        let half = self.s.m.bin(at, Bin::LShr, cl, five);
+        let idx_a = self.s.m.bin(at, Bin::Add, pair, half);
+        let two = self.s.m.i32(2);
+        let base_b = self.s.m.bin(at, Bin::Add, pair, two);
+        let idx_b = self.s.m.bin(at, Bin::Add, base_b, half);
+        let lds = self.s.lds();
+        let pa = self.s.m.element(at, lds, idx_a);
+        let pb = self.s.m.element(at, lds, idx_b);
+        self.s.m.store(at, pa, a);
+        self.s.m.store(at, pb, b);
+        self.group_sync(at);
+        let one = self.s.m.i32(1);
+        let three = self.s.m.i32(3);
+        let k1 = self.s.m.bin(at, Bin::Add, pair, one);
+        let k3 = self.s.m.bin(at, Bin::Add, pair, three);
+        let p0 = self.s.m.element(at, lds, pair);
+        let p1 = self.s.m.element(at, lds, k1);
+        let p2 = self.s.m.element(at, lds, base_b);
+        let p3 = self.s.m.element(at, lds, k3);
+        let lo_a = self.s.m.load(at, p0);
+        let hi_a = self.s.m.load(at, p1);
+        let lo_b = self.s.m.load(at, p2);
+        let hi_b = self.s.m.load(at, p3);
+        if use_pp {
+            self.exchange_dirty = Some((at, bank));
+        } else {
+            self.group_sync(at);
+        }
+        Ok(((lo_a, hi_a), (lo_b, hi_b)))
+    }
+
+    /// The first of the exchange dwords of this thread's console wave (made in the entry
+    /// block): 8 per console wave with 2-bank ping-pong, else 4.
     fn exchange_pair(&mut self, slot: u32) -> V {
         if let Some(v) = self.pair {
             return v;
@@ -5013,10 +5177,10 @@ impl<'a> Lower<'a> {
         let thread = self.console_thread();
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
-        let one = self.s.m.i32(1);
-        let twice = self.s.m.bin(e, Bin::Shl, wave, one);
+        let shift = self.s.m.i32(if self.exchange_pingpong { 3 } else { 2 });
+        let quad = self.s.m.bin(e, Bin::Shl, wave, shift);
         let base = self.s.m.i32(slot);
-        let v = self.s.m.bin(e, Bin::Add, base, twice);
+        let v = self.s.m.bin(e, Bin::Add, base, quad);
         self.pair = Some(v);
         v
     }
@@ -7255,9 +7419,10 @@ impl<'a> Lower<'a> {
         // The host's table of strides by heap slot tells a buffer view
         // (not 0) from anything else, which is still read as a constant
         // buffer; only the load that fits the slot runs.
+        let cbv_raw = super::cbv_as_raw() && !matches!(src, Source::Built { .. });
         let picked = match kind {
-            None => self.slot_stride(src)?,
-            Some(_) => None,
+            None if !cbv_raw => self.slot_stride(src)?,
+            _ => None,
         };
         if let Some(stride) = picked {
             let zero = self.s.m.i32(0);
@@ -7306,7 +7471,7 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
-        if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
+        if matches!(kind, Some(u) if u.kind == ResourceType::Srv) || cbv_raw {
             // The size in a structure's header (its second dword), which a
             // copy of it loops over.
             let size = *offset == 4
@@ -9972,15 +10137,7 @@ impl<'a> Lower<'a> {
                     } else {
                         let i32t = self.s.t.i32;
                         let has = self.s.m.cast(c, Cast::ZExt, any, i32t);
-                        // (console waves meeting on their own: both in one meeting)
-                        let ((lo_has, hi_has), (lo, hi)) = if self.pairs.is_some() {
-                            let both = self.exchange_pairs(&[has, mine]);
-                            (both[0], both[1])
-                        } else {
-                            let has = self.exchange_halves(c, has)?;
-                            let c = self.cur;
-                            (has, self.exchange_halves(c, mine)?)
-                        };
+                        let ((lo_has, hi_has), (lo, hi)) = self.exchange_halves_two(c, has, mine)?;
                         let c = self.cur;
                         let z = self.s.m.i32(0);
                         let in_lo = self.s.m.cmp(c, pred::NE, lo_has, z);
@@ -12909,7 +13066,6 @@ impl<'a> Lower<'a> {
             // A constant buffer read per lane (a dynamically indexed array).
             // shortcut: the console's CBV descriptor is taken to have a 16-byte
             // stride, as the vector loads of whole rows suggest.
-            let h = self.handle(site, src, false, (13, 0x1_0000))?;
             let byte = match index {
                 Some(i) => {
                     let sixteen = self.s.m.i32(16);
@@ -12921,6 +13077,14 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
+            if super::cbv_as_raw() && !matches!(src, Source::Built { .. }) {
+                let h = self.handle(site, src, false, (11, 0))?;
+                for (k, x) in self.raw_dwords(h, byte, count).into_iter().enumerate() {
+                    self.write(inst, Reg::V(reg + k as u8), x, guard);
+                }
+                return Ok(());
+            }
+            let h = self.handle(site, src, false, (13, 0x1_0000))?;
             for k in 0..count {
                 let four = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, byte, four);
@@ -13467,7 +13631,14 @@ impl<'a> Lower<'a> {
                 0
             };
             let threads = self.s.threads.map(|t| t[0]).unwrap_or(u32::MAX);
-            let mesh_guard = if limit > 0 && threads > limit {
+            let mesh_guard = if let Some((dyn_v, dyn_p)) = self.mesh_counts {
+                let lim = if primitive { dyn_p } else { dyn_v };
+                let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
+                match guard {
+                    Some(g) => Some(self.s.m.bin(self.cur, Bin::And, g, in_bounds)),
+                    None => Some(in_bounds),
+                }
+            } else if limit > 0 && threads > limit {
                 let lim = self.s.m.i32(limit);
                 let in_bounds = self.s.m.cmp(self.cur, pred::IULT, flat, lim);
                 match guard {

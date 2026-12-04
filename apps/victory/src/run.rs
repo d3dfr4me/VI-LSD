@@ -213,10 +213,26 @@ pub fn run(
                 cfg.cache_subdir("images")?
             }
         }
+    } else if let Some(scale) = std::env::var("VICTORY_LSD_TEMPORAL_SCALE")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+    {
+        match native_1440p::prepare_temporal_scale(&mut prepared, scale) {
+            Ok(()) => {
+                println!(
+                    "display        the title's output, scene at {scale} of it through its own temporal upscaler (VICTORY_LSD_TEMPORAL_SCALE)"
+                );
+                cfg.cache_subdir(&format!("images/temporal-{scale:.4}"))?
+            }
+            Err(e) => {
+                println!("upscaling      VICTORY_LSD_TEMPORAL_SCALE was not patched in: {e:#}");
+                cfg.cache_subdir("images")?
+            }
+        }
     } else {
         cfg.cache_subdir("images")?
     };
-    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    victory_hle::modules::d3d12x::use_cache(cfg.cache_dir.clone(), true);
     let image = victory_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the

@@ -472,6 +472,19 @@ pub(crate) fn queued() -> u64 {
     behind::queued()
 }
 
+/// Submits a closed internal upload-only `HostList` asynchronously on the
+/// `victory-submit` thread via `execute_late` (or synchronously if `behind`
+/// is disabled).
+#[cfg(windows)]
+pub(crate) fn submit_internal(host: crate::host::HostList) {
+    if behind::on() {
+        behind::submit_internal(host);
+    } else if let Some(gpu) = crate::host::host() {
+        gpu.execute_sync_internal(&host);
+        crate::list::recycle_unused(host);
+    }
+}
+
 /// For the frame-rate line.
 #[cfg(windows)]
 pub(crate) fn behind_line(frames: f64) {

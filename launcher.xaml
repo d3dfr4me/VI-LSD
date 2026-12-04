@@ -1,0 +1,268 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ xmlns:shell="clr-namespace:System.Windows.Shell;assembly=PresentationFramework"
+ Title="VIctoryLSD - Low Spec Demon" Width="1240" Height="780" MinWidth="1040" MinHeight="680"
+ WindowStartupLocation="CenterScreen" WindowStyle="None" ResizeMode="CanResize"
+ Background="#080808" Foreground="#FFFFFF" FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" SnapsToDevicePixels="True">
+ <shell:WindowChrome.WindowChrome><shell:WindowChrome CaptionHeight="0" ResizeBorderThickness="6" GlassFrameThickness="0" CornerRadius="0"/></shell:WindowChrome.WindowChrome>
+ <Window.Resources>
+  <Style TargetType="ScrollBar"><Setter Property="Background" Value="#171717"/><Setter Property="Width" Value="10"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ScrollBar"><Grid Background="{TemplateBinding Background}"><Track x:Name="PART_Track" Orientation="{TemplateBinding Orientation}" IsDirectionReversed="True"><Track.DecreaseRepeatButton><RepeatButton Command="ScrollBar.PageUpCommand" Opacity="0" Focusable="False"/></Track.DecreaseRepeatButton><Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType="Thumb"><Border Background="#666666" CornerRadius="4" Margin="2"/></ControlTemplate></Thumb.Template></Thumb></Track.Thumb><Track.IncreaseRepeatButton><RepeatButton Command="ScrollBar.PageDownCommand" Opacity="0" Focusable="False"/></Track.IncreaseRepeatButton></Track></Grid><ControlTemplate.Triggers><Trigger Property="Orientation" Value="Horizontal"><Setter TargetName="PART_Track" Property="IsDirectionReversed" Value="False"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter><Style.Triggers><Trigger Property="Orientation" Value="Horizontal"><Setter Property="Width" Value="Auto"/><Setter Property="Height" Value="10"/></Trigger></Style.Triggers></Style>
+  <Style TargetType="TextBlock"><Setter Property="Foreground" Value="#F5F5F5"/></Style>
+  <Style TargetType="ToolTip"><Setter Property="Background" Value="#202020"/><Setter Property="Foreground" Value="White"/></Style>
+  <Style TargetType="Button">
+   <Setter Property="Foreground" Value="White"/><Setter Property="Background" Value="#202020"/><Setter Property="BorderBrush" Value="#666666"/>
+   <Setter Property="BorderThickness" Value="1"/><Setter Property="Padding" Value="14,8"/><Setter Property="Cursor" Value="Hand"/>
+   <Setter Property="FocusVisualStyle"><Setter.Value><Style><Setter Property="Control.Template"><Setter.Value><ControlTemplate><Rectangle Margin="2" Stroke="#FFC629" StrokeThickness="2" StrokeDashArray="2,2"/></ControlTemplate></Setter.Value></Setter></Style></Setter.Value></Setter>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+    <Border x:Name="surface" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" Padding="{TemplateBinding Padding}" CornerRadius="2"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+    <ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="surface" Property="Background" Value="#3C3C3C"/></Trigger><Trigger Property="IsPressed" Value="True"><Setter TargetName="surface" Property="Opacity" Value="0.65"/></Trigger><Trigger Property="IsEnabled" Value="False"><Setter TargetName="surface" Property="Opacity" Value="0.4"/></Trigger></ControlTemplate.Triggers>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style x:Key="Sidebar" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+   <Setter Property="Background" Value="Transparent"/><Setter Property="BorderThickness" Value="0"/><Setter Property="Foreground" Value="#BBBBBB"/><Setter Property="HorizontalContentAlignment" Value="Left"/><Setter Property="Padding" Value="18,13"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button"><Border x:Name="surface" Background="{TemplateBinding Background}" CornerRadius="3" Padding="{TemplateBinding Padding}"><ContentPresenter HorizontalAlignment="Left" VerticalAlignment="Center"/></Border><ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="surface" Property="Background" Value="#202020"/><Setter Property="Foreground" Value="White"/></Trigger><Trigger Property="Tag" Value="active"><Setter TargetName="surface" Property="Background" Value="#222222"/><Setter Property="Foreground" Value="White"/></Trigger><Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="surface" Property="Background" Value="#303030"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style x:Key="Nav" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+   <Setter Property="Background" Value="#18000000"/><Setter Property="BorderThickness" Value="0"/><Setter Property="Padding" Value="18,14"/><Setter Property="FontWeight" Value="SemiBold"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button"><Border x:Name="surface" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}" BorderThickness="0,0,0,3" BorderBrush="Transparent"><ContentPresenter/></Border><ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="surface" Property="Background" Value="#55000000"/></Trigger><Trigger Property="Tag" Value="active"><Setter TargetName="surface" Property="BorderBrush" Value="#FFC629"/></Trigger><Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="surface" Property="BorderBrush" Value="#FFFFFF"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style x:Key="Link" TargetType="Button" BasedOn="{StaticResource Sidebar}"><Setter Property="Padding" Value="0,10"/><Setter Property="Foreground" Value="#DDDDDD"/></Style>
+  <Style x:Key="WindowButton" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}"><Setter Property="FontFamily" Value="Segoe MDL2 Assets"/><Setter Property="FontSize" Value="12"/><Setter Property="Width" Value="46"/><Setter Property="Height" Value="32"/><Setter Property="Background" Value="Transparent"/><Setter Property="BorderThickness" Value="0"/><Setter Property="Padding" Value="0"/></Style>
+  <Style TargetType="TextBox"><Setter Property="Background" Value="#171717"/><Setter Property="Foreground" Value="#FFFFFF"/><Setter Property="CaretBrush" Value="White"/><Setter Property="BorderBrush" Value="#505050"/><Setter Property="BorderThickness" Value="1"/><Setter Property="Padding" Value="9,6"/><Setter Property="VerticalContentAlignment" Value="Center"/><Style.Triggers><Trigger Property="IsKeyboardFocused" Value="True"><Setter Property="BorderBrush" Value="#FFC629"/></Trigger><Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.4"/></Trigger></Style.Triggers></Style>
+  <Style TargetType="ComboBoxItem"><Setter Property="Background" Value="#242424"/><Setter Property="Foreground" Value="White"/><Setter Property="Padding" Value="10,8"/><Style.Triggers><Trigger Property="IsHighlighted" Value="True"><Setter Property="Background" Value="#555555"/></Trigger><Trigger Property="IsSelected" Value="True"><Setter Property="Foreground" Value="#FFC629"/></Trigger></Style.Triggers></Style>
+  <Style TargetType="ComboBox">
+   <Setter Property="Foreground" Value="White"/><Setter Property="Background" Value="#171717"/><Setter Property="BorderBrush" Value="#505050"/><Setter Property="MinHeight" Value="34"/><Setter Property="ScrollViewer.VerticalScrollBarVisibility" Value="Auto"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="ComboBox"><Grid><ToggleButton Focusable="False" IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"><ToggleButton.Template><ControlTemplate TargetType="ToggleButton"><Border x:Name="field" Background="#171717" BorderBrush="#505050" BorderThickness="1"><TextBlock Text="&#xE70D;" Foreground="#FFFFFF" FontFamily="Segoe MDL2 Assets" FontSize="10" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,12,0"/></Border><ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="field" Property="BorderBrush" Value="#FFC629"/></Trigger></ControlTemplate.Triggers></ControlTemplate></ToggleButton.Template></ToggleButton><ContentPresenter Margin="10,4,32,4" VerticalAlignment="Center" IsHitTestVisible="False" Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"/><Popup x:Name="PART_Popup" IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" AllowsTransparency="True" Focusable="False" PopupAnimation="Fade"><Border MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}" MaxHeight="300" Background="#242424" BorderBrush="#666666" BorderThickness="1"><ScrollViewer CanContentScroll="True"><ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained"/></ScrollViewer></Border></Popup></Grid><ControlTemplate.Triggers><Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter Property="BorderBrush" Value="#FFC629"/></Trigger><Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.4"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter>
+  </Style>
+  <Style TargetType="CheckBox"><Setter Property="Foreground" Value="White"/><Setter Property="Margin" Value="0,5"/><Setter Property="VerticalContentAlignment" Value="Center"/><Setter Property="Cursor" Value="Hand"/></Style>
+  <Style x:Key="Switch" TargetType="CheckBox" BasedOn="{StaticResource {x:Type CheckBox}}"><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="CheckBox"><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="48"/></Grid.ColumnDefinitions><ContentPresenter VerticalAlignment="Center"/><Border x:Name="track" Grid.Column="1" Height="24" CornerRadius="12" Background="#444444"><Ellipse x:Name="knob" Fill="White" Width="18" Height="18" HorizontalAlignment="Left" Margin="3"/></Border></Grid><ControlTemplate.Triggers><Trigger Property="IsChecked" Value="True"><Setter TargetName="track" Property="Background" Value="#FFC629"/><Setter TargetName="knob" Property="HorizontalAlignment" Value="Right"/></Trigger><Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="track" Property="BorderBrush" Value="White"/><Setter TargetName="track" Property="BorderThickness" Value="2"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter></Style>
+  <Style TargetType="RadioButton"><Setter Property="Foreground" Value="White"/><Setter Property="VerticalContentAlignment" Value="Center"/></Style>
+  <Style x:Key="Preset" TargetType="RadioButton" BasedOn="{StaticResource {x:Type RadioButton}}"><Setter Property="Cursor" Value="Hand"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RadioButton"><Border x:Name="surface" Background="#181818" BorderBrush="#333333" BorderThickness="1,1,1,3" Padding="8,12"><ContentPresenter HorizontalAlignment="Center"/></Border><ControlTemplate.Triggers><Trigger Property="IsChecked" Value="True"><Setter TargetName="surface" Property="BorderBrush" Value="#FFC629"/><Setter TargetName="surface" Property="Background" Value="#29251B"/></Trigger><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="surface" Property="Background" Value="#333333"/></Trigger><Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="surface" Property="BorderBrush" Value="White"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter></Style>
+  <Style x:Key="SectionLabel" TargetType="TextBlock"><Setter Property="Foreground" Value="#AAAAAA"/><Setter Property="Margin" Value="0,0,0,10"/></Style>
+ </Window.Resources>
+ <Border BorderBrush="#303030" BorderThickness="1">
+  <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="220"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+   <Grid Background="#050505"><Grid.RowDefinitions><RowDefinition Height="116"/><RowDefinition Height="*"/><RowDefinition Height="70"/></Grid.RowDefinitions>
+    <Image x:Name="imgBanner" Width="180" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="20,22,0,0" Stretch="Uniform"/>
+    <StackPanel Grid.Row="1" Margin="14,36,14,0"><TextBlock Text="YOUR GAME" FontSize="12" FontWeight="Bold" Margin="14,0,0,14"/>
+     <Button x:Name="btnHome" Style="{StaticResource Sidebar}" Padding="12,14"><Grid><Grid.ColumnDefinitions><ColumnDefinition Width="30"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="&#xE7FC;" FontFamily="Segoe MDL2 Assets" Foreground="#FFC629" FontSize="20" VerticalAlignment="Center"/><TextBlock x:Name="lblSidebarGame" Grid.Column="1" Text="Set up your game" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" MaxWidth="130" FontSize="12"/></Grid></Button>
+     <TextBlock Text="TOOLS" FontSize="12" FontWeight="Bold" Margin="14,38,0,10"/>
+     <Button x:Name="btnShaderNav" Content="Warm shaders" Style="{StaticResource Sidebar}"/>
+     <Button x:Name="btnBenchNav" Content="Benchmarks" Style="{StaticResource Sidebar}"/>
+     <Button x:Name="btnToggleDev" Content="Developer tools" Style="{StaticResource Sidebar}"/>
+    </StackPanel>
+    <Button x:Name="btnToggleCmd" Grid.Row="2" Style="{StaticResource Sidebar}" Margin="14,4,14,16"><StackPanel Orientation="Horizontal"><TextBlock Text="&#xE756;" FontFamily="Segoe MDL2 Assets" Margin="0,0,10,0" VerticalAlignment="Center"/><TextBlock Text="Console output"/></StackPanel></Button>
+   </Grid>
+   <Grid Grid.Column="1" ClipToBounds="True">
+    <Grid.Background><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#C891AC" Offset="0"/><GradientStop Color="#656584" Offset="0.65"/><GradientStop Color="#8B6F68" Offset="1"/></LinearGradientBrush></Grid.Background>
+    <Image x:Name="imgCity" Stretch="UniformToFill" IsHitTestVisible="False"/>
+    <Rectangle IsHitTestVisible="False"><Rectangle.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#30000000" Offset="0"/><GradientStop Color="#10000000" Offset="0.5"/><GradientStop Color="#80000000" Offset="1"/></LinearGradientBrush></Rectangle.Fill></Rectangle>
+    <Grid><Grid.RowDefinitions><RowDefinition Height="36"/><RowDefinition Height="66"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+     <Grid><Border x:Name="titleDrag" Background="Transparent" Margin="0,0,140,0"/><StackPanel Orientation="Horizontal" HorizontalAlignment="Right"><Button x:Name="btnMinimize" Content="&#xE921;" Style="{StaticResource WindowButton}" ToolTip="Minimize" AutomationProperties.Name="Minimize"/><Button x:Name="btnMaximize" Content="&#xE922;" Style="{StaticResource WindowButton}" ToolTip="Maximize" AutomationProperties.Name="Maximize"/><Button x:Name="btnClose" Content="&#xE8BB;" Style="{StaticResource WindowButton}" ToolTip="Close" AutomationProperties.Name="Close"/></StackPanel></Grid>
+     <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,0,28,0"><Button x:Name="btnNavPlay" Content="PLAY" Style="{StaticResource Nav}"/><Button x:Name="btnNavPerformance" Content="PERFORMANCE" Style="{StaticResource Nav}"/><Button x:Name="btnNavSettings" Content="SETTINGS" Style="{StaticResource Nav}"/></StackPanel>
+     <Grid Grid.Row="2">
+      <ScrollViewer x:Name="viewPlay" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" VerticalContentAlignment="Stretch"><Grid MinHeight="550" Margin="38,0,38,40"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="26"/><ColumnDefinition Width="370"/></Grid.ColumnDefinitions>
+       <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center" MaxWidth="440" Margin="0,0,0,30">
+        <Viewbox Stretch="Uniform" StretchDirection="DownOnly"><StackPanel><TextBlock Text="VICTORYLSD" FontFamily="Impact" FontStyle="Italic" FontSize="82"><TextBlock.Effect><DropShadowEffect Color="Black" BlurRadius="2" ShadowDepth="3" Opacity="0.85"/></TextBlock.Effect></TextBlock><TextBlock Text="L O W   S P E C   D E M O N" FontSize="17" FontWeight="SemiBold" HorizontalAlignment="Center" Margin="0,0,0,28"/></StackPanel></Viewbox>
+        <Button x:Name="btnPlay" Content="PLAY" FontSize="24" FontWeight="Bold" Foreground="#090909" Height="70" BorderBrush="#FFFFFF" BorderThickness="3" Margin="0,0,0,22"><Button.Template><ControlTemplate TargetType="Button"><Border x:Name="outer" CornerRadius="4" BorderBrush="#DDDDDD" BorderThickness="3" Padding="2"><Border CornerRadius="2" BorderBrush="#555555" BorderThickness="1"><Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#FFFFFF" Offset="0"/><GradientStop Color="#BBBBBB" Offset="1"/></LinearGradientBrush></Border.Background><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border></Border><ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="outer" Property="BorderBrush" Value="#FFC629"/></Trigger><Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="outer" Property="BorderBrush" Value="#FFC629"/></Trigger><Trigger Property="IsPressed" Value="True"><Setter TargetName="outer" Property="Opacity" Value="0.7"/></Trigger><Trigger Property="IsEnabled" Value="False"><Setter TargetName="outer" Property="Opacity" Value="0.55"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Button.Template></Button>
+        <Border Background="#A0000000" CornerRadius="20" Padding="16,9" HorizontalAlignment="Center"><TextBlock x:Name="lblPresetSummary" Text="8 GB - Champ / Series S" FontSize="12" FontWeight="SemiBold"/></Border>
+        <Button x:Name="btnChangeConfig" Content="Change configuration" Style="{StaticResource Link}" HorizontalAlignment="Center" Margin="0,8,0,0"/>
+       </StackPanel>
+       <Border Grid.Column="2" Background="#F5050505" Padding="26" VerticalAlignment="Center" BorderBrush="#383838" BorderThickness="1"><StackPanel>
+        <TextBlock x:Name="lblReady" Text="LAUNCH CONFIGURATION" FontSize="19" FontWeight="Bold" Margin="0,0,0,22"/>
+        <TextBlock Text="Game executable" Style="{StaticResource SectionLabel}"/>
+        <DockPanel LastChildFill="True"><Button DockPanel.Dock="Right" x:Name="btnChangeGame" Content="Change" Style="{StaticResource Link}" Padding="10,0,0,0"/><TextBlock x:Name="lblGameFile" Text="Select your game executable" TextTrimming="CharacterEllipsis" FontWeight="SemiBold" VerticalAlignment="Center"/></DockPanel>
+        <Border Height="1" Background="#383838" Margin="0,20"/>
+        <TextBlock Text="Memory preset" Style="{StaticResource SectionLabel}"/>
+        <UniformGrid Columns="3" Margin="0,0,0,23"><RadioButton x:Name="rbUnder8" GroupName="Memory" Content="&lt; 8 GB" Style="{StaticResource Preset}"/><RadioButton x:Name="rb8Champ" GroupName="Memory" Content="8 GB" Style="{StaticResource Preset}"/><RadioButton x:Name="rbOver8" GroupName="Memory" Content="&gt; 8 GB" Style="{StaticResource Preset}"/></UniformGrid>
+        <TextBlock Text="Shader optimization" Style="{StaticResource SectionLabel}"/>
+        <ComboBox x:Name="cbOpt" Margin="0,0,0,18"><ComboBoxItem Content="63 - Balanced"/><ComboBoxItem Content="127 - Full optimize"/><ComboBoxItem Content="0 - Fastest compile"/></ComboBox>
+        <CheckBox x:Name="chkWarmUsed" Content="Used pipelines only" Style="{StaticResource Switch}" Margin="0,0,0,22" ToolTip="Compile only pipelines used in earlier runs. Turning this off compiles all known pipelines and takes longer."/>
+        <Button x:Name="btnWarm" Content="WARM SHADERS" Background="Transparent" BorderBrush="White" FontWeight="SemiBold" Height="42"/>
+        <TextBlock x:Name="lblSetupNote" Foreground="#FFD873" TextWrapping="Wrap" FontSize="11" Margin="0,16,0,0"/>
+       </StackPanel></Border>
+      </Grid></ScrollViewer>
+      <ScrollViewer x:Name="viewSettings" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" Margin="36,8,36,30"><Border Background="#F8101010" Padding="30"><StackPanel>
+       <TextBlock Text="SETTINGS" FontSize="26" FontWeight="Bold"/><TextBlock Text="Connect your game, runtime, and working folder." Foreground="#AAAAAA" Margin="0,8,0,28"/>
+       <TextBlock Text="Game executable" Style="{StaticResource SectionLabel}"/><DockPanel Margin="0,0,0,20"><Button x:Name="btnGame" DockPanel.Dock="Right" Content="Browse" Width="90" Margin="12,0,0,0"/><TextBox x:Name="tbGame" AutomationProperties.Name="Game executable"/></DockPanel>
+       <TextBlock Text="VIctoryLSD runtime" Style="{StaticResource SectionLabel}"/><DockPanel Margin="0,0,0,20"><Button x:Name="btnVictory" DockPanel.Dock="Right" Content="Browse" Width="90" Margin="12,0,0,0"/><TextBox x:Name="tbVictory" AutomationProperties.Name="VIctoryLSD runtime"/></DockPanel>
+       <TextBlock Text="Working folder" Style="{StaticResource SectionLabel}"/><DockPanel><Button x:Name="btnWorkDir" DockPanel.Dock="Right" Content="Browse" Width="90" Margin="12,0,0,0"/><TextBox x:Name="tbWorkDir" AutomationProperties.Name="Working folder"/></DockPanel><TextBlock Text="Stores cache, data, and logs. Choose a folder outside the repository." Foreground="#999999" FontSize="12" TextWrapping="Wrap" Margin="0,8,0,24"/>
+       <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="24"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><StackPanel><TextBlock Text="Console profile" Style="{StaticResource SectionLabel}"/><ComboBox x:Name="cbProfile" AutomationProperties.Name="Console profile"><ComboBoxItem Content="Series S"/><ComboBoxItem Content="Series X"/></ComboBox></StackPanel><StackPanel Grid.Column="2"><TextBlock Text="CPU target" Style="{StaticResource SectionLabel}"/><TextBox x:Name="tbCpu" MinHeight="34" AutomationProperties.Name="CPU target"/></StackPanel></Grid>
+       <Button x:Name="btnSave" Content="SAVE SETTINGS" Background="#FFC629" Foreground="Black" FontWeight="Bold" HorizontalAlignment="Right" Margin="0,28,0,0"/>
+       <TextBlock Text="Play and Warm Shaders also save your current configuration." Foreground="#999999" FontSize="12" Margin="0,16,0,0"/>
+      </StackPanel></Border></ScrollViewer>
+      <ScrollViewer x:Name="viewPerformance" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" Margin="36,8,36,30"><Border Background="#F8101010" Padding="30"><StackPanel>
+       <TextBlock Text="PERFORMANCE" FontSize="26" FontWeight="Bold"/><TextBlock Text="Fine-tune memory behavior for your hardware." Foreground="#AAAAAA" Margin="0,8,0,24"/>
+       <DockPanel><Button x:Name="btnPresetHome" DockPanel.Dock="Right" Content="Change preset"/><StackPanel><TextBlock Text="VRAM PRESET" FontWeight="Bold" Foreground="#FFC629"/><TextBlock Text="Choose &lt; 8 GB, 8 GB Champ, or &gt; 8 GB on the Play screen." TextWrapping="Wrap" Margin="0,8,18,0"/></StackPanel></DockPanel>
+       <Border Height="1" Background="#383838" Margin="0,24"/>
+       <CheckBox x:Name="chkLooseRam" Content="Keep LOOSE windows in RAM"/><TextBlock Text="Avoid caching LOOSE windows in VRAM." Foreground="#999999" Margin="20,0,0,20"/>
+       <CheckBox x:Name="chkEvictOverride" Content="Override memory eviction thresholds"/>
+       <StackPanel Orientation="Horizontal" Margin="20,8,0,24"><TextBlock x:Name="lblHigh" Text="High (%)" VerticalAlignment="Center"/><TextBox x:Name="tbHigh" Width="65" Margin="12,0,30,0" AutomationProperties.Name="High eviction percentage"/><TextBlock x:Name="lblLow" Text="Low (%)" VerticalAlignment="Center"/><TextBox x:Name="tbLow" Width="65" Margin="12,0,0,0" AutomationProperties.Name="Low eviction percentage"/></StackPanel>
+       <CheckBox x:Name="chkAggEvict" Content="Aggressive VRAM eviction"/><TextBlock Text="Increases GPU usage and evicts textures more often. May cause black textures that do not recover." Foreground="#E4B26A" TextWrapping="Wrap" Margin="20,4,0,26"/>
+       <Border Height="1" Background="#383838" Margin="0,0,0,24"/>
+       <TextBlock Text="CPU THREADS &amp; FRAME GENERATION" FontWeight="Bold" Foreground="#FFC629"/>
+       <TextBlock x:Name="lblCoreInfo" Foreground="#999999" Margin="0,8,0,16" TextWrapping="Wrap" ToolTip="Scales by physical cores (not SMT/HT): THIN = cores-1 (max 7) + 1 Map thread, or 2 Map threads on 9+ physical cores."/>
+       <CheckBox x:Name="chkThreadOverride" Content="Override thread counts" ToolTip="Off = auto-scale to physical CPU cores. On = use custom THIN, Map and DirectStorage thread counts."/>
+       <StackPanel Orientation="Horizontal" Margin="20,8,0,22"><TextBlock x:Name="lblThinThreads" Text="THIN" VerticalAlignment="Center"/><TextBox x:Name="tbThinThreads" Width="55" Margin="10,0,26,0" HorizontalContentAlignment="Center" ToolTip="VICTORY_THIN_THREADS (1-32)" AutomationProperties.Name="THIN threads"/><TextBlock x:Name="lblMapThreads" Text="Map" VerticalAlignment="Center"/><TextBox x:Name="tbMapThreads" Width="55" Margin="10,0,26,0" HorizontalContentAlignment="Center" ToolTip="VICTORY_MAP_THREADS (1-8)" AutomationProperties.Name="Map threads"/><TextBlock x:Name="lblDsWorkers" Text="DirectStorage" VerticalAlignment="Center"/><TextBox x:Name="tbDsWorkers" Width="55" Margin="10,0,0,0" HorizontalContentAlignment="Center" ToolTip="VICTORY_DSTORAGE_WORKERS (0 = Auto, 1-32)" AutomationProperties.Name="DirectStorage workers"/></StackPanel>
+       <Grid Margin="0,0,0,18"><Grid.ColumnDefinitions><ColumnDefinition Width="170"/><ColumnDefinition Width="*"/><ColumnDefinition Width="140"/></Grid.ColumnDefinitions><TextBlock Text="THIN / GPU priority" VerticalAlignment="Center" ToolTip="Thread priority for THIN command-list workers and GPU submit/relay threads (VICTORY_HELPER_PRIORITY + VICTORY_LSD_SUBMIT_PRIO)."/><Slider Grid.Column="1" x:Name="slThreadPrio" Minimum="0" Maximum="3" Value="2" TickFrequency="1" IsSnapToTickEnabled="True" VerticalAlignment="Center" Margin="0,0,14,0" AutomationProperties.Name="THIN and GPU thread priority"/><TextBlock Grid.Column="2" x:Name="lblThreadPrio" Text="Highest (2)" FontWeight="SemiBold" VerticalAlignment="Center" HorizontalAlignment="Right"/></Grid>
+       <Grid Margin="0,0,0,22"><Grid.ColumnDefinitions><ColumnDefinition Width="170"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions><TextBlock Text="DirectStorage priority" VerticalAlignment="Center" ToolTip="Priority for DirectStorage world-streaming unpack workers (VICTORY_DSTORAGE_PRIORITY). Higher speeds up streaming at some CPU cost."/><ComboBox Grid.Column="1" x:Name="cbDstoragePrio" AutomationProperties.Name="DirectStorage priority"><ComboBoxItem Content="-1 - Below Normal (default, best FPS)"/><ComboBoxItem Content="0 - Normal"/><ComboBoxItem Content="1 - Above Normal (faster streaming)"/><ComboBoxItem Content="2 - Highest (max world streaming)"/></ComboBox></Grid>
+       <CheckBox x:Name="chkDlssFramegen" Content="Enable DLSS Frame Generation (RTX 40/50+)"/><TextBlock Text="Launches with VICTORY_FRAMEGEN=1 ready (requires Get-NVIDIA-DLSS.cmd). Pick 2X/3X/4X in the F1 menu in-game." Foreground="#999999" TextWrapping="Wrap" Margin="20,4,0,14"/>
+       <CheckBox x:Name="chkFsrFramegen" Content="Enable AMD FSR 3 Frame Generation (2X, RTX 20/30+)"/><TextBlock Text="Launches with VICTORY_FSR_FRAMEGEN=1 + VICTORY_DLSS=1 ready (requires Get-AMD-FSR.cmd + Get-NVIDIA-DLSS.cmd). Toggle 2X in the F1 menu in-game." Foreground="#999999" TextWrapping="Wrap" Margin="20,4,0,26"/>
+       <Border Background="#202020" Padding="20"><StackPanel><TextBlock Text="SHADER OPTIMIZATION" FontWeight="Bold"/><TextBlock Text="Balanced (63) is the default. Full optimization (127) takes longer to compile. Select the optimization level and warm used pipelines from the Play screen." Foreground="#BBBBBB" TextWrapping="Wrap" Margin="0,10,0,0"/></StackPanel></Border>
+       <TextBlock Text="Changes are saved when you Play, Warm Shaders, or Save Settings." Foreground="#999999" FontSize="12" Margin="0,26,0,0" TextWrapping="Wrap"/>
+      </StackPanel></Border></ScrollViewer>
+      <ScrollViewer x:Name="pnlDev" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" VerticalContentAlignment="Stretch" Margin="36,8,36,30"><Border xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Background="#101010" Padding="24" BorderBrush="#333333" BorderThickness="1" MinHeight="550">
+            <DockPanel LastChildFill="True">
+                
+                <DockPanel DockPanel.Dock="Top" Margin="0,0,0,5">
+                    <TextBlock Text="DEVELOPER TOOLS" FontWeight="Bold" Foreground="#FFC629" VerticalAlignment="Center" DockPanel.Dock="Left" FontSize="20" />
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" DockPanel.Dock="Right">
+                        <Button x:Name="btnMemHud" Content="Start Mem-HUD" Height="30" Padding="7,1" Margin="0,0,3,0" Background="#282828" BorderBrush="#555555" ToolTip="Launch mem-hud.exe overlay" />
+                        <Button x:Name="btnMemHudBrowse" Content="..." Height="30" Padding="5,1" Margin="0,0,4,0" ToolTip="Select mem-hud.exe path" />
+                        <Button x:Name="btnDevHide" Content="Back to Play" Height="30" Padding="8,1" />
+                    </StackPanel>
+                </DockPanel>
+
+                
+                <Border DockPanel.Dock="Top" Background="#191919" BorderBrush="#333333" BorderThickness="1" CornerRadius="3" Padding="6,3" Margin="0,0,0,5">
+                    <CheckBox x:Name="chkSkipBink" Content="Skip Bink videos (skips some cutscene stuff + TV videos)" />
+                </Border>
+
+                
+                <Grid Height="440">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="6" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    
+                    <Border Grid.Row="0" Background="#191919" BorderBrush="#333333" BorderThickness="1" CornerRadius="3" Padding="6,5">
+                        <DockPanel LastChildFill="True">
+                            <StackPanel DockPanel.Dock="Top" Margin="0,0,0,4">
+                                <TextBlock Text="--champ Settings (champ.txt)" FontWeight="SemiBold" Foreground="#FFFFFF" />
+                                <TextBlock Text="Saved to champ.txt (KEY=VALUE per line; empty value unsets)" Foreground="#8D96A8" FontSize="9.5" />
+                            </StackPanel>
+                            <TextBox x:Name="tbChampFlags" AcceptsReturn="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" VerticalContentAlignment="Top" Background="#090909" Foreground="#EEEEEE" BorderBrush="#383838" FontFamily="Consolas" FontSize="12" Padding="5" MinHeight="140" />
+                        </DockPanel>
+                    </Border>
+
+                    
+                    <Border Grid.Row="2" Background="#191919" BorderBrush="#333333" BorderThickness="1" CornerRadius="3" Padding="6,5">
+                        <DockPanel LastChildFill="True">
+                            <StackPanel DockPanel.Dock="Top" Margin="0,0,0,4">
+                                <TextBlock Text="VIctoryLSD Launch Flags" FontWeight="SemiBold" Foreground="#FFFFFF" />
+                                <TextBlock Text="CLI args, --champ, or KEY=VAL overrides (one per line or space-separated)" Foreground="#8D96A8" FontSize="9.5" />
+                            </StackPanel>
+                            <Border Background="#090909" BorderBrush="#383838" BorderThickness="1">
+                                <DockPanel LastChildFill="True">
+                                    <TextBlock DockPanel.Dock="Top" Text="VIctoryLSD.exe" Foreground="#6F778A" FontFamily="Consolas" FontSize="10.5" Padding="5,4,5,1" />
+                                    <TextBox x:Name="tbLaunchFlags" AcceptsReturn="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" VerticalContentAlignment="Top" Background="Transparent" Foreground="#EEEEEE" BorderThickness="0" FontFamily="Consolas" FontSize="12" Padding="5,1,5,5" MinHeight="140" />
+                                </DockPanel>
+                            </Border>
+                        </DockPanel>
+                    </Border>
+                </Grid>
+            </DockPanel>
+        </Border>
+
+        
+        </ScrollViewer>
+      <ScrollViewer x:Name="viewBench" Visibility="Collapsed" VerticalScrollBarVisibility="Auto" Margin="36,8,36,30"><StackPanel><Border Background="#F8101010" Padding="24"><StackPanel><TextBlock Text="BENCHMARKS" FontSize="26" FontWeight="Bold"/><TextBlock Text="Compare a test run with your fastest clean Champ baseline." Foreground="#AAAAAA" TextWrapping="Wrap" Margin="0,8,0,0"/></StackPanel></Border><Border xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Background="#101010" Padding="24" BorderBrush="#333333" BorderThickness="1" Margin="0,20,0,0">
+                    <StackPanel>
+                        <DockPanel Margin="0,0,0,4">
+                            <TextBlock Text="A/B Testing" FontWeight="SemiBold" Foreground="#FFC629" VerticalAlignment="Center" DockPanel.Dock="Left" />
+                            <TextBlock x:Name="lblAbVerdict" Text="" FontSize="10" FontWeight="SemiBold" Foreground="#AAAAAA" VerticalAlignment="Center" HorizontalAlignment="Right" DockPanel.Dock="Right" />
+                        </DockPanel>
+
+                        
+                        <Grid Margin="0,0,0,5">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="48" />
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="40" />
+                                <ColumnDefinition Width="60" />
+                                <ColumnDefinition Width="12" />
+                                <ColumnDefinition Width="90" />
+                                <ColumnDefinition Width="8" />
+                                <ColumnDefinition Width="80" />
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="Name:" VerticalAlignment="Center" />
+                            <TextBox Grid.Column="1" x:Name="tbBenchName" Text="ab-test" Height="30" Margin="0,0,5,0" />
+                            <TextBlock Grid.Column="2" Text="Sec:" VerticalAlignment="Center" />
+                            <TextBox Grid.Column="3" x:Name="tbBenchDur" Text="210" Height="30" HorizontalContentAlignment="Center" />
+                            <Button Grid.Column="5" x:Name="btnBenchRun" Content="Run A/B" Height="30" Padding="3,1" Background="#2E5E4E" BorderBrush="#448A73" />
+                            <Button Grid.Column="7" x:Name="btnAbRefresh" Content="Reload" Height="30" Padding="3,1" ToolTip="Rescan logs in Work Dir" />
+                        </Grid>
+
+                        
+                        <Grid Margin="0,0,0,5">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="5" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+
+                            
+                            <Border Grid.Column="0" Background="#0A0A0A" BorderBrush="#333333" BorderThickness="1" CornerRadius="2" Padding="5,4">
+                                <StackPanel>
+                                    <TextBlock Text="--champ (Best)" FontWeight="SemiBold" Foreground="#FFC629" FontSize="10" Margin="0,0,0,2" />
+                                    <TextBlock x:Name="lblChampLogName" Text="(none)" Foreground="#AAAAAA" FontSize="9.5" TextTrimming="CharacterEllipsis" Height="30" Padding="0,2,0,0" Margin="0,0,0,3" />
+                                    <TextBlock x:Name="tbChampStats" Text="(no logs found)" FontFamily="Consolas" FontSize="12" Foreground="#EEEEEE" LineHeight="19" />
+                                </StackPanel>
+                            </Border>
+
+                            
+                            <Border Grid.Column="2" Background="#0A0A0A" BorderBrush="#333333" BorderThickness="1" CornerRadius="2" Padding="5,4">
+                                <StackPanel>
+                                    <TextBlock x:Name="lblCompareHeader" Text="Compare Run" FontWeight="SemiBold" Foreground="#FFC629" FontSize="10" Margin="0,0,0,2" />
+                                    <ComboBox x:Name="cbLastLog" Height="30" FontSize="10" Margin="0,0,0,3" />
+                                    <TextBlock x:Name="tbLastStats" Text="(no logs found)" FontFamily="Consolas" FontSize="12" Foreground="#EEEEEE" LineHeight="19" />
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+
+                        
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="5" />
+                                <ColumnDefinition Width="86" />
+                                <ColumnDefinition Width="5" />
+                                <ColumnDefinition Width="74" />
+                            </Grid.ColumnDefinitions>
+                            <Button Grid.Column="0" x:Name="btnApplyChamp" Content="Apply to Champ" Height="30" Padding="4,1" IsEnabled="False" Background="#2A6B4A" BorderBrush="#419C6E" ToolTip="Enabled when Last Run is faster than --champ with 0 OOM/TDR/crash" />
+                            <Button Grid.Column="2" x:Name="btnCompareSel" Content="Full Compare" Height="30" Padding="4,1" ToolTip="Print full lsd-compare.py report in CMD pane" />
+                            <Button Grid.Column="4" x:Name="btnComparePick" Content="Pick Logs..." Height="30" Padding="4,1" />
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                
+                </StackPanel></ScrollViewer>
+     </Grid>
+     <Border Grid.Row="3" x:Name="pnlCmd" Visibility="Collapsed" Background="#FA090909" BorderBrush="#444444" BorderThickness="0,1,0,0" Height="210" Padding="20,12"><DockPanel><DockPanel DockPanel.Dock="Top" Margin="0,0,0,10"><TextBlock x:Name="lblCmdTitle" Text="Console output" FontWeight="SemiBold" VerticalAlignment="Center"/><StackPanel Orientation="Horizontal" HorizontalAlignment="Right"><Button x:Name="btnCmdStop" Content="Stop" IsEnabled="False" Background="#632828" Padding="12,4" Margin="8,0,0,0"/><Button x:Name="btnCmdClear" Content="Clear" Padding="12,4" Margin="8,0,0,0"/><Button x:Name="btnCmdHide" Content="Hide" Padding="12,4" Margin="8,0,0,0"/></StackPanel></DockPanel><TextBox x:Name="tbConsole" IsReadOnly="True" AcceptsReturn="True" TextWrapping="NoWrap" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" VerticalContentAlignment="Top" Background="#080808" Foreground="#DDDDDD" BorderThickness="0" FontFamily="Consolas" FontSize="12"/></DockPanel></Border>
+    </Grid>
+   </Grid>
+<Border xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ x:Name="pnlActivity" Grid.ColumnSpan="2" Panel.ZIndex="50" Visibility="Collapsed" VerticalAlignment="Bottom" Height="116" Background="#181818" BorderBrush="#4A4A4A" BorderThickness="0,1,0,0">
+ <Border.RenderTransform><TranslateTransform Y="116"/></Border.RenderTransform>
+ <Grid><Grid.RowDefinitions><RowDefinition Height="4"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+  <ProgressBar x:Name="activityProgress" Height="4" Minimum="0" Maximum="100" Value="0" Foreground="#FFC629" Background="#333333" IsIndeterminate="True">
+   <ProgressBar.Template><ControlTemplate TargetType="ProgressBar"><Grid x:Name="PART_Track" Background="{TemplateBinding Background}" ClipToBounds="True"><Border x:Name="PART_Indicator" Background="{TemplateBinding Foreground}" HorizontalAlignment="Left"/><Border x:Name="pulse" Visibility="Collapsed" Background="{TemplateBinding Foreground}"/></Grid><ControlTemplate.Triggers><Trigger Property="IsIndeterminate" Value="True"><Setter TargetName="PART_Indicator" Property="Visibility" Value="Collapsed"/><Setter TargetName="pulse" Property="Visibility" Value="Visible"/><Trigger.EnterActions><BeginStoryboard x:Name="pulseAnimation"><Storyboard><DoubleAnimation Storyboard.TargetName="pulse" Storyboard.TargetProperty="Opacity" From="0.25" To="1" Duration="0:0:0.8" AutoReverse="True" RepeatBehavior="Forever"/></Storyboard></BeginStoryboard></Trigger.EnterActions><Trigger.ExitActions><StopStoryboard BeginStoryboardName="pulseAnimation"/></Trigger.ExitActions></Trigger></ControlTemplate.Triggers></ControlTemplate></ProgressBar.Template>
+  </ProgressBar>
+  <Grid Grid.Row="1" Margin="30,18,26,16"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="248"/></Grid.ColumnDefinitions>
+   <StackPanel Margin="0,0,26,0" VerticalAlignment="Center"><DockPanel><TextBlock x:Name="lblActivityPercent" DockPanel.Dock="Right" Foreground="#FFC629" FontSize="13" FontWeight="SemiBold" Margin="18,0,0,0"/><TextBlock x:Name="lblActivityTitle" Text="PREPARING" FontSize="14" FontWeight="Bold" TextTrimming="CharacterEllipsis"/></DockPanel><TextBlock x:Name="lblActivityDetail" Text="Preparing the process..." Foreground="#BBBBBB" FontSize="12" TextWrapping="Wrap" MaxHeight="34" Margin="0,7,0,0"/></StackPanel>
+   <Grid Grid.Column="1" VerticalAlignment="Center"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions><TextBlock x:Name="lblActivityElapsed" Text="00:00" FontSize="11" Foreground="#AAAAAA" HorizontalAlignment="Right" Margin="0,0,4,7"/>
+    <StackPanel Grid.Row="1" Orientation="Horizontal" HorizontalAlignment="Right"><Button x:Name="btnActivityDetails" Content="DETAILS" Background="Transparent" BorderThickness="0" Foreground="#CCCCCC" FontSize="11" Margin="0,0,12,0" Padding="12,8"/><Grid>
+     <Grid.Resources><Style x:Key="ActivityAction" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}"><Setter Property="Width" Value="116"/><Setter Property="Height" Value="36"/><Setter Property="FontSize" Value="11"/><Setter Property="FontWeight" Value="Bold"/><Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button"><Border x:Name="pill" BorderBrush="#666666" BorderThickness="1" CornerRadius="18" Background="#222222"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border><ControlTemplate.Triggers><Trigger Property="IsMouseOver" Value="True"><Setter TargetName="pill" Property="BorderBrush" Value="#FFC629"/></Trigger><Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="pill" Property="BorderBrush" Value="#FFC629"/></Trigger><Trigger Property="IsEnabled" Value="False"><Setter TargetName="pill" Property="Opacity" Value="0.4"/></Trigger></ControlTemplate.Triggers></ControlTemplate></Setter.Value></Setter></Style></Grid.Resources>
+     <Button x:Name="btnActivityCancel" Content="CANCEL" Style="{StaticResource ActivityAction}"/><Button x:Name="btnActivityDismiss" Content="CLOSE" Visibility="Collapsed" Style="{StaticResource ActivityAction}"/>
+    </Grid></StackPanel>
+   </Grid>
+  </Grid>
+ </Grid>
+</Border>
+
+  </Grid>
+ </Border>
+</Window>

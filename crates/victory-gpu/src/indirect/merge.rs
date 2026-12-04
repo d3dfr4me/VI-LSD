@@ -57,9 +57,9 @@ pub(crate) fn on() -> bool {
 pub(crate) struct Call {
     /// The list's title calls before it ([`crate::host::HostList::title_calls`]).
     pub(crate) calls: u64,
-    /// The title's changes of the binding before it, of root constants and
-    /// of the rest ([`crate::draw::State::rebinds`]).
-    pub(crate) rebinds: [u64; 2],
+    /// The title's changes of the binding before it: [constants, others, views, tables]
+    /// ([`crate::draw::State::rebinds`]).
+    pub(crate) rebinds: [u64; 4],
     /// PC numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch.
     pub(crate) kind: u32,
     /// The host pipeline (its object's address).
@@ -100,7 +100,7 @@ pub(crate) struct Run {
     /// The list's title calls, the title's changes of the binding, and the
     /// list's epoch, after the last execution.
     pub(crate) calls: u64,
-    pub(crate) rebinds: [u64; 2],
+    pub(crate) rebinds: [u64; 4],
     pub(crate) epoch: u64,
     /// The last execution's binding left the epoch where it found it.
     pub(crate) settled: bool,
@@ -190,6 +190,17 @@ pub(crate) fn verdict(run: Option<&Run>, call: &Call) -> Verdict {
     } else if call.clamped {
         Verdict::Clamped
     } else if call.rebinds[1] != run.rebinds[1] {
+        let dv = call.rebinds[2] != run.rebinds[2];
+        let dt = call.rebinds[3] != run.rebinds[3];
+        let other_only = (call.rebinds[1] - run.rebinds[1])
+            > (call.rebinds[2] - run.rebinds[2]) + (call.rebinds[3] - run.rebinds[3]);
+        if dv && !dt && !other_only {
+            REBOUND_BREAKDOWN[0].fetch_add(1, Ordering::Relaxed);
+        } else if dt && !dv && !other_only {
+            REBOUND_BREAKDOWN[1].fetch_add(1, Ordering::Relaxed);
+        } else {
+            REBOUND_BREAKDOWN[2].fetch_add(1, Ordering::Relaxed);
+        }
         Verdict::Rebound
     } else if call.rebinds[0] != run.rebinds[0] {
         Verdict::Constants
@@ -225,6 +236,9 @@ impl Held {
     }
 }
 
+/// Breakdown of `Verdict::Rebound`: `[views_only, tables_only, mixed_or_other]`.
+static REBOUND_BREAKDOWN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
 /// Of indirect executions run, by [`Verdict`], then those joined.
 static COUNTS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
 const JOINED: usize = 11;
@@ -246,12 +260,14 @@ pub(crate) fn line(frames: f64) {
     if all == 0.0 {
         return;
     }
+    let [rb_views, rb_tables, rb_other] =
+        std::array::from_fn::<f64, 3, _>(|i| REBOUND_BREAKDOWN[i].swap(0, Ordering::Relaxed) as f64 / frames);
     tracing::info!(
         "indirect executions per frame: {all:.0}, {joins:.0} could join the one before them in one execution \
          (VICTORY_INDIRECT_MERGE=1 joins them: now {}), {joined:.0} joined; of the others {first:.0} first on their \
          list, {between:.0} after a title call that records, {counted:.0} with a count buffer or more records (theirs \
          or the one's before), {alone:.0} kept alone, {differs:.0} of another kind or pipeline, {clamped:.0} clamped \
-         by a pass of their own, {rebound:.0} after the title changed their binding, {constants:.0} after it changed \
+         by a pass of their own, {rebound:.0} after the title changed their binding (views_only={rb_views:.0}, tables_only={rb_tables:.0}, other={rb_other:.0}), {constants:.0} after it changed \
          root constants only, {unsettled:.0} after a binding that changed the list, {apart:.0} with their record apart",
         if on() { "on" } else { "off" }
     );

@@ -419,6 +419,13 @@ impl Drop for SyncedHeaps {
 /// to `Create*View` are already mirrored by [`mirror`]; raw CPU copies leave
 /// only write-watch pages to reveal which slots changed.
 ///
+/// NOTE (2026-12-02 `VICTORY_LSD_HEAP_WRITER_PROBE=1`, `PAGE_READONLY` VEH):
+/// 93 unique guest writer stacks (3,143 write hits, 0 read hits) write directly
+/// into the placed shader-visible heap (both descriptors and constant-buffer ring
+/// data via `+0x4d9efd0`, `+0x4d9f200`, `+0x4f45bc`, `+0x4ecc821`, etc.). Replacing
+/// `sync_heaps()` with RAGE writer detours is impractical; optimize `sync_heaps()`
+/// directly instead.
+///
 /// Upstream VIctory 86a5ed6 does the same and counts 1,300 to 14,400 such
 /// slots a frame in the world of the title this fork works on, against a
 /// few hundred views made by calls; without it those host slots stayed
@@ -475,6 +482,9 @@ pub(crate) fn sync_heaps() {
         let began = std::time::Instant::now();
         let mirrored_end = (start + u64::from(mirrored_count) * step).min(end);
         let taken = written.take(start as usize, mirrored_end as usize);
+        if crate::lsd_xray::heap_writer_probe_on() && !heap.samplers() {
+            crate::lsd_xray::probe_heap_writers(start, mirrored_end, &taken);
+        }
         spent[0] += since(began);
         let mut parts: Vec<(usize, usize)> = Vec::new();
         for (range_from, range_end) in taken {
@@ -611,11 +621,17 @@ pub(crate) fn sync_heaps() {
         }
         spent[1] += since(began);
         let began = std::time::Instant::now();
-        crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
-            for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
+        if make.len() <= 32 {
+            for &index in &make {
                 host.mirror(index, start + u64::from(index) * step, false);
             }
-        });
+        } else {
+            crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
+                for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
+                    host.mirror(index, start + u64::from(index) * step, false);
+                }
+            });
+        }
         spent[2] += since(began);
         if !wait.is_empty() {
             host.copied_wait(frame, std::mem::take(&mut wait));

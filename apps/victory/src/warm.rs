@@ -1,58 +1,129 @@
-//! `victory warm`: host pipelines made ahead of a run (`known_pipelines`), in
-//! processes of their own: a compiler that crashes or hangs costs one pipeline.
+//! Unified `victory warm`: translates shaders, freezes static-sampler order,
+//! compiles known pipelines in crash-isolated workers, and writes
+//! `host-pipelines.bin` + `profile.txt` under the single configured cache root.
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
+use victory_hle::cache::{self, CacheLayout};
 use victory_hle::known_pipelines as known;
 
-/// Pipelines a process makes before another takes its place: the compiler's
-/// and the translations' memory goes with it.
+/// Pipelines a child process makes before another takes its place: keeps the
+/// driver compiler's memory bounded.
 const AT_ONCE: usize = 40;
-/// A pipeline that takes longer is taken for one the compiler hangs on.
+/// A pipeline that takes longer is treated as a compiler hang.
 const LONGEST: Duration = Duration::from_secs(180);
-
-/// As the runs count one that takes long.
+/// Same threshold runs use to mark slow pipelines.
 const SLOW_MS: f64 = 1000.0;
 
-fn folder() -> Result<PathBuf> {
-    let cfg = victory_core::Config::load()?;
-    Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
+pub struct WarmOptions {
+    pub paths: Vec<PathBuf>,
+    pub used: bool,
+    pub wide_opt: bool,
+    pub jobs: Option<usize>,
+    pub limit: Option<usize>,
+    pub again: bool,
+    pub these: Option<String>,
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
-    let dir = folder()?;
-    if let Some(these) = these {
-        return make(&dir, &these);
+/// Applies `last-run-profile.txt` for any shader switch not already set in the
+/// current environment, then applies `--wide-opt` if requested.
+/// Returns how many switches were inherited from `last-run-profile.txt`.
+fn apply_profile_env(layout: &CacheLayout, wide_opt: bool) -> usize {
+    let mut inherited = 0usize;
+    if let Some(last) = cache::read_profile(&layout.last_run_profile_file()) {
+        for (k, v) in last.inheritable_env() {
+            if std::env::var_os(&k).is_none() {
+                // SAFETY: called at startup before any worker threads are spawned.
+                unsafe { std::env::set_var(&k, &v) };
+                inherited += 1;
+            }
+        }
     }
+    if wide_opt {
+        let all = victory_shader::emit::shader_opt_bits::ALL.to_string();
+        // SAFETY: called at startup before any worker threads are spawned.
+        unsafe { std::env::set_var("VICTORY_SHADER_OPT", all) };
+    }
+    inherited
+}
+
+pub fn run(opts: WarmOptions) -> Result<()> {
+    let cfg = victory_core::Config::load()?;
+    let layout = CacheLayout::from_root(&cfg.cache_dir);
+    layout
+        .ensure_dirs()
+        .with_context(|| format!("creating {}", layout.root.display()))?;
+
+    if let Some(these) = opts.these {
+        return make_worker(&layout, &these);
+    }
+
+    let inherited = apply_profile_env(&layout, opts.wide_opt);
+    let _ = cache::init(&layout.root, false);
+
+    let profile = victory_shader::emit::ShaderProfile::current();
+    let profile_hash = cache::profile_short_hash(&profile);
+    let opt_val = victory_shader::emit::shader_opt();
+    let wide_on = (opt_val & victory_shader::emit::shader_opt_bits::WIDE) != 0;
+    println!("cache       : {}", layout.root.display());
+    println!(
+        "profile     : {profile_hash} (shader_opt={opt_val} wide_opt={}, early_depth={}, bvh_no_hit={}, dyn_mesh={}{})",
+        if wide_on { "on" } else { "off" },
+        u8::from(victory_shader::emit::early_depth()),
+        u8::from(victory_shader::emit::bvh_no_hit()),
+        u8::from(victory_shader::emit::dyn_mesh_on()),
+        if inherited > 0 {
+            format!(", inherited {inherited} flags from last run")
+        } else {
+            String::new()
+        },
+    );
+
+    // Step 1: Translate shaders from title files (skipped when `--used` is passed).
+    if !opts.used {
+        let paths = if !opts.paths.is_empty() {
+            Some(opts.paths)
+        } else {
+            cfg.game_dir.clone().map(|d| vec![d])
+        };
+        if let Some(paths) = paths {
+            crate::translate::precompile(paths, opts.jobs)?;
+        }
+    }
+
     let began = Instant::now();
-    // (A first preload on a PC no run has written pipelines down on yet: none known.)
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
-    // The driver keeps what is made here by program path and card: made by
-    // another copy of this program, or on the other card of a PC with two, a
-    // pipeline is not made for this one (v2026.11.27.8 made them all on an RTX
-    // 5060 Ti while the runs played on the RTX 5070 beside it: black parts in
-    // the picture where the 5070 had not made a pipeline yet).
+    let dir = &layout.pipelines;
+
+    // Step 2: Freeze static-sampler ordering from all known shaders before
+    // computing the warm fingerprint or spawning workers.
+    let primed = known::prime_samplers(dir);
+    if primed > 0 {
+        println!("samplers    : primed from {primed} known shaders");
+    }
+
+    // Step 3: Compile known pipelines in crash-isolated child processes.
+    // Keyed on normalized translator profile + driver + adapter (not exe path,
+    // so renaming victory.exe <-> VIctoryLSD.exe never invalidates warm-done.txt).
+    let card = victory_shader::emit::host::hardware_adapter()
+        .map(|(_, name, _)| name)
+        .unwrap_or_default();
     let fingerprint = {
-        let program = std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let card = victory_shader::emit::host::hardware_adapter().map(|(_, name, _)| name).unwrap_or_default();
         let mut h = blake3::Hasher::new();
         h.update(known::fingerprint().as_bytes());
-        h.update(program.as_bytes());
         h.update(card.as_bytes());
-        (h.finalize().to_hex()[..16].to_owned(), card)
+        h.finalize().to_hex()[..16].to_owned()
     };
-    let (fingerprint, card) = fingerprint;
-    let done_file = dir.join("warm-done.txt");
-    let bad_file = dir.join("warm-bad.txt");
-    let keys = known::keys(&dir);
+
+    let done_file = layout.warm_done_file();
+    let bad_file = layout.warm_bad_file();
+    let keys = known::keys(dir);
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     let mut done: HashSet<&str> = HashSet::new();
     for line in listed.lines() {
@@ -62,111 +133,120 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             done.insert(key);
         }
     }
-    let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
-    let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
-    let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
-    let early: HashSet<&str> = early.lines().collect();
-    // Those earlier runs drew with first, the others in no order (by key).
+    let bad_text = std::fs::read_to_string(&bad_file).unwrap_or_default();
+    let bad: HashSet<&str> = bad_text.lines().filter_map(|l| l.split(' ').next()).collect();
+    let early_text = std::fs::read_to_string(layout.early_file()).unwrap_or_default();
+    let early: HashSet<&str> = early_text.lines().filter(|l| !l.is_empty()).collect();
+    let slow_text = std::fs::read_to_string(layout.slow_file()).unwrap_or_default();
+    let slow: HashSet<&str> = slow_text
+        .lines()
+        .filter_map(|l| l.split(' ').next())
+        .filter(|k| !k.is_empty())
+        .collect();
+
+    // Prioritize pipelines earlier runs drew with (`early`), then `slow`, then the rest.
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
+            let wanted = !opts.used || early.contains(key) || slow.contains(key);
+            (opts.again || !done.contains(key)) && !bad.contains(key) && wanted
         })
         .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
-    all.truncate(limit.unwrap_or(usize::MAX));
+    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), !slow.contains(keys[n].as_str()), &keys[n]));
+    all.truncate(opts.limit.unwrap_or(usize::MAX));
+
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let jobs = opts.jobs.unwrap_or(cores * 2 / 3).max(1);
     println!(
-        "{} pipelines known, {} made before ({fingerprint}, on {card}), {} bad; {} to make, {jobs} processes",
+        "{} pipelines known ({} early, {} slow), {} warmed before ({fingerprint}, on {card}), {} bad; {} to warm, {jobs} processes",
         keys.len(),
+        early.len(),
+        slow.len(),
         done.len(),
         bad.len(),
         all.len()
     );
-    let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
-    let next = AtomicUsize::new(0);
-    let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
-    let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
-    // (Read back by the runs: these are made beside the others, not before.)
-    let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(dir.join("slow-pipelines.txt"))?);
-    let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
-    std::thread::scope(|s| {
-        for _ in 0..jobs.min(chunks.len()) {
-            s.spawn(|| {
-                while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let mut rest = chunk;
-                    while !rest.is_empty() {
-                        let (made, ended) = child(rest, |n, ms, there| {
-                            if ms >= SLOW_MS {
-                                let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
+
+    if !all.is_empty() {
+        let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
+        let next = AtomicUsize::new(0);
+        let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
+        let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
+        let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(layout.slow_file())?);
+        let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
+        std::thread::scope(|s| {
+            for _ in 0..jobs.min(chunks.len()) {
+                s.spawn(|| {
+                    while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let mut rest = chunk;
+                        while !rest.is_empty() {
+                            let (made, ended) = child(rest, |n, ms, there| {
+                                if ms >= SLOW_MS {
+                                    let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
+                                }
+                                let mut state = lock(&state);
+                                state.0.push(ms);
+                                state.1 += usize::from(!there);
+                                let count = state.0.len();
+                                if count.is_multiple_of(1000) {
+                                    println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
+                                }
+                                drop(state);
+                                if there {
+                                    let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+                                }
+                            });
+                            rest = &rest[made.min(rest.len())..];
+                            match (ended, rest.split_first()) {
+                                (Some(why), Some((&n, after))) => {
+                                    println!("pipeline {n} {}: {why}", keys[n]);
+                                    let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+                                    lock(&state).2 += 1;
+                                    rest = after;
+                                }
+                                _ => break,
                             }
-                            let mut state = lock(&state);
-                            state.0.push(ms);
-                            state.1 += usize::from(!there);
-                            let count = state.0.len();
-                            if count.is_multiple_of(1000) {
-                                println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
-                            }
-                            drop(state);
-                            // One with no host pipeline was left out (a
-                            // pipeline the run's switches leave out, such as
-                            // `CS_RaytracingResolve` without the structure
-                            // builder) or refused: not done, so that a warm
-                            // with other switches still makes it.
-                            if there {
-                                let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
-                            }
-                        });
-                        rest = &rest[made.min(rest.len())..];
-                        match (ended, rest.split_first()) {
-                            (Some(why), Some((&n, after))) => {
-                                // The one it was at.
-                                println!("pipeline {n} {}: {why}", keys[n]);
-                                let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
-                                lock(&state).2 += 1;
-                                rest = after;
-                            }
-                            _ => break,
                         }
                     }
-                }
-            });
-        }
-    });
-    let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
-    times.sort_by(f64::total_cmp);
-    let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
-    println!(
-        "{} made in {:.0} s ({refused} have no host pipeline, {crashed} ended their process); ms each: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
-        times.len(),
-        began.elapsed().as_secs_f64(),
-        at(0.5),
-        at(0.9),
-        at(0.99),
-        times.last().copied().unwrap_or(0.0),
-        times.iter().sum::<f64>() / 1e3
-    );
+                });
+            }
+        });
+        let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
+        times.sort_by(f64::total_cmp);
+        let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
+        println!(
+            "{} made in {:.0} s ({refused} have no host pipeline, {crashed} ended their process); ms each: median {:.1}, p90 {:.1}, p99 {:.1}, most {:.0}, sum {:.0} s",
+            times.len(),
+            began.elapsed().as_secs_f64(),
+            at(0.5),
+            at(0.9),
+            at(0.99),
+            times.last().copied().unwrap_or(0.0),
+            times.iter().sum::<f64>() / 1e3
+        );
+    }
+
+    // Step 4: Always populate & save `host-pipelines.bin` and write `profile.txt`.
+    into_library(&layout, opts.jobs)?;
+    cache::write_profile(&layout.warm_profile_file(), &victory_shader::emit::ShaderProfile::current());
     Ok(())
 }
 
-/// `victory preload`'s last step: the pipelines a run makes while it loads
-/// (the early list) and those that take a second or more, made again in this
-/// process and stored in the host pipeline library the runs load at their
-/// start. `run` made them in processes of their own first, so the driver has
-/// them and they come quickly; those that ended a process are left out. Not
-/// all the known ones: one process holding the compiler's memory for 88,000
-/// pipelines is what `AT_ONCE` keeps `run` from.
-pub fn into_library(jobs: Option<usize>) -> Result<()> {
-    let dir = folder()?;
-    let cfg = victory_core::Config::load()?;
-    known::use_library(cfg.cache_subdir("shaders")?);
-    let keys = known::keys(&dir);
-    let read = |file: &str| std::fs::read_to_string(dir.join(file)).unwrap_or_default();
-    let (bad, early, slow) = (read("warm-bad.txt"), read("early-pipelines.txt"), read("slow-pipelines.txt"));
+/// Populates `host-pipelines.bin` with all early + slow pipelines (excluding bad)
+/// so the next game launch loads them immediately without compiling.
+fn into_library(layout: &CacheLayout, jobs: Option<usize>) -> Result<()> {
+    let dir = &layout.pipelines;
+    let _ = cache::init(&layout.root, true);
+    let keys = known::keys(dir);
+    let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+    let (bad, early, slow) = (read(layout.warm_bad_file()), read(layout.early_file()), read(layout.slow_file()));
     let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
-    let early: HashSet<&str> = early.lines().collect();
-    let slow: HashSet<&str> = slow.lines().filter_map(|l| l.split(' ').next()).filter(|k| !k.is_empty()).collect();
+    let early: HashSet<&str> = early.lines().filter(|l| !l.is_empty()).collect();
+    let slow: HashSet<&str> = slow
+        .lines()
+        .filter_map(|l| l.split(' ').next())
+        .filter(|k| !k.is_empty())
+        .collect();
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
@@ -174,14 +254,19 @@ pub fn into_library(jobs: Option<usize>) -> Result<()> {
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
-    let threads = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3).max(1);
-    println!("into the pipeline library: {} pipelines (loading and slow ones), {threads} threads", all.len());
+    let threads = jobs
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3)
+        .max(1);
+    println!(
+        "into the pipeline library: {} pipelines (early + slow), {threads} threads",
+        all.len()
+    );
     let began = Instant::now();
     let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
     std::thread::scope(|s| {
         for t in 0..threads {
             let these: Vec<usize> = all.iter().copied().skip(t).step_by(threads).collect();
-            let (count, made, total, dir) = (&count, &made, all.len(), &dir);
+            let (count, made, total) = (&count, &made, all.len());
             s.spawn(move || {
                 known::make(dir, &these, |_, came| {
                     let Some((_, there)) = came else { return };
@@ -208,7 +293,8 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Has a process make `these`; how many it made, and how it ended if not well.
+/// Spawns a child process to compile `these` pipelines; returns how many it
+/// finished and why it exited if it failed or hung.
 fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Option<String>) {
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
     let spawned = std::env::current_exe().and_then(|exe| {
@@ -265,23 +351,23 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
     (made, Some(why))
 }
 
-/// What such a process does.
-fn make(dir: &Path, these: &str) -> Result<()> {
-    let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
-    let cfg = victory_core::Config::load()?;
-    victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
+/// Child worker entry point (`victory warm --these ...`).
+fn make_worker(layout: &CacheLayout, these: &str) -> Result<()> {
+    let these: Vec<usize> = these
+        .split(',')
+        .map(|n| n.parse().context("--these"))
+        .collect::<Result<_>>()?;
+    let _ = cache::init(&layout.root, false);
     let mut out = std::io::stdout();
-    known::make(dir, &these, |n, came| {
+    known::make(&layout.pipelines, &these, |n, came| {
         let told = match came {
             None => writeln!(out, "at {n}"),
             Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
         };
         if told.and_then(|()| out.flush()).is_err() {
-            // Whoever asked is gone.
             std::process::exit(1);
         }
     });
-    // Without what a run's end does (nothing to save, the host's threads).
     let _ = out.flush();
     std::process::exit(0)
 }

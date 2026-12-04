@@ -36,7 +36,7 @@
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::core::{Interface, s};
+use windows::core::s;
 
 use crate::host::{HostList, host, transition};
 
@@ -532,24 +532,9 @@ fn record_clamp_as(
         ),
     ];
     let skip = usize::from(!waits);
-    static SMART_BARRIERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let smart = *SMART_BARRIERS.get_or_init(|| std::env::var_os("VICTORY_LSD_SMART_BARRIERS").is_some_and(|v| v == "1"));
-    let skip_second = usize::from(!waits || smart);
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
-        if waits && smart {
-            let mut scoped = Vec::with_capacity(3);
-            scoped.push(uav_barrier_for(src));
-            if let Some((cbuf, _)) = count
-                && cbuf.as_raw() != src.as_raw()
-            {
-                scoped.push(uav_barrier_for(cbuf));
-            }
-            scoped.push(transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-            l.ResourceBarrier(&scoped);
-        } else {
-            l.ResourceBarrier(&first[skip..]);
-        }
+        l.ResourceBarrier(&first[skip..]);
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
@@ -560,7 +545,7 @@ fn record_clamp_as(
             l.SetComputeRootUnorderedAccessView(4, budget);
             l.Dispatch(records.div_ceil(64), 1, 1);
         }
-        l.ResourceBarrier(&second[skip_second..]);
+        l.ResourceBarrier(&second[skip..]);
     }
     true
 }
@@ -593,15 +578,21 @@ pub(crate) fn open_batch(
     source: (u64, &ID3D12Resource),
     recent: &[(u64, ID3D12Resource)],
 ) -> Option<(batch::Table, ID3D12Resource)> {
+    let xray = crate::lsd_xray::on();
+    let t0 = xray.then(std::time::Instant::now);
     let c = batch_clamp()?;
     let budget = list.budget()?;
+    let t1 = xray.then(std::time::Instant::now);
     let (jobs, at) = list.scratch(batch::TABLE)?;
+    let t2 = xray.then(std::time::Instant::now);
     let (dst, base, before) = list.batch_place()?;
+    let t3 = xray.then(std::time::Instant::now);
     let gpu = |b: &ID3D12Resource| {
         // SAFETY: a live buffer.
         Some(unsafe { b.GetGPUVirtualAddress() }).filter(|at| at.is_multiple_of(4))
     };
     // A source there is none of is the first again, which no job names.
+    use windows::core::Interface;
     let mut ids = [0u64; batch::SOURCES];
     let mut sources = [gpu(source.1)?; batch::SOURCES];
     let mut src_res: Vec<&ID3D12Resource> = Vec::with_capacity(batch::SOURCES);
@@ -619,9 +610,39 @@ pub(crate) fn open_batch(
             }
         }
     }
+    let t4 = xray.then(std::time::Instant::now);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     batch::record(c, &list.list, (&dst, before), budget, sources, &src_res, jobs);
+    if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4)) = (t0, t1, t2, t3, t4) {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let t5 = std::time::Instant::now();
+        static BO: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+        static BO_LAST: AtomicU64 = AtomicU64::new(0);
+        BO[0].fetch_add(1, Relaxed);
+        BO[1].fetch_add((t1 - t0).as_nanos() as u64, Relaxed);
+        BO[2].fetch_add((t2 - t1).as_nanos() as u64, Relaxed);
+        BO[3].fetch_add((t3 - t2).as_nanos() as u64, Relaxed);
+        BO[4].fetch_add((t4 - t3).as_nanos() as u64, Relaxed);
+        BO[5].fetch_add((t5 - t4).as_nanos() as u64, Relaxed);
+        let now = crate::host::now_ms();
+        let last = BO_LAST.load(Relaxed);
+        if now >= last + 15_000
+            && BO_LAST.compare_exchange(last, now, Relaxed, Relaxed).is_ok()
+        {
+            let v: [u64; 6] = std::array::from_fn(|i| BO[i].swap(0, Relaxed));
+            tracing::info!(
+                target: "victory_gpu::host",
+                "[LSD-BOPEN-15S] calls={} | budget={:.1}ms scratch={:.1}ms place={:.1}ms keep={:.1}ms record={:.1}ms",
+                v[0],
+                v[1] as f64 / 1e6,
+                v[2] as f64 / 1e6,
+                v[3] as f64 / 1e6,
+                v[4] as f64 / 1e6,
+                v[5] as f64 / 1e6,
+            );
+        }
+    }
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
@@ -653,7 +674,7 @@ unsafe fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                // SAFETY: borrowed pointer; caller keeps `resource` alive past `ResourceBarrier`.
+                // SAFETY: borrowed pointer matching `host::transition`; `ManuallyDrop` never releases it.
                 pResource: unsafe { std::mem::transmute_copy(resource) },
             }),
         },

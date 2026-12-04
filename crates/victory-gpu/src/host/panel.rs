@@ -29,9 +29,9 @@ const EVERY: Duration = Duration::from_millis(500);
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
-const COLUMNS: u32 = 40;
-const LINES: u32 = 10;
-const RIM: u32 = 3;
+const COLUMNS: u32 = 50;
+const LINES: u32 = 18;
+const RIM: u32 = 4;
 
 /// The texts are put into one of these in turn: the card reads the others,
 /// at most half a second old.
@@ -123,7 +123,7 @@ fn painted(lines: &[String], shape: Shape, scale: u32, colours: [&[u8]; 2], pitc
 #[derive(Clone, Copy, Default)]
 struct Counters([u64; COUNTERS]);
 
-const COUNTERS: usize = 11;
+const COUNTERS: usize = 30;
 
 impl Counters {
     fn now() -> Counters {
@@ -133,18 +133,39 @@ impl Counters {
         #[cfg(not(feature = "diagnostics"))]
         let recording = 0;
         let get = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+        let (sp, fl, after) = super::split_peek();
+        let thin = crate::list::thin::peek_stats();
         Counters([
-            super::worked(),
-            get(&CARD_CLOCK_US[0]),
-            get(&CARD_CLOCK_US[1]),
-            get(&CARD_CLOCK_US[2]),
-            get(&PREPARING[3]),
-            get(&COPY_BACK[0]),
-            get(&COPY_BACK[1]),
-            get(&crate::shadow::CARD_STATS[0]),
-            crate::draw::dropped_now(),
-            recording,
-            crate::draw::drawn(),
+            super::worked(),               // 0: submit active us
+            get(&CARD_CLOCK_US[0]),        // 1: gpu idle us
+            get(&CARD_CLOCK_US[1]),        // 2: gpu idle behind us
+            get(&CARD_CLOCK_US[2]),        // 3: submit wait for gpu us
+            get(&PREPARING[3]),            // 4: tex bytes
+            get(&COPY_BACK[0]),            // 5: copy back us
+            get(&COPY_BACK[1]),            // 6: copy back bytes
+            get(&crate::shadow::CARD_STATS[0]), // 7: card upload bytes
+            crate::draw::dropped_now(),    // 8: dropped draws
+            recording,                     // 9: recording ns (diag)
+            crate::draw::drawn(),          // 10: draws
+            sp[0],                         // 11: write watch ns
+            sp[8],                         // 12: finding what to ask ns
+            sp[2],                         // 13: lists steps ns
+            sp[6],                         // 14: refreshes ns
+            sp[7],                         // 15: copies & fills ns
+            sp[3],                         // 16: snapshots ns
+            sp[4],                         // 17: card copies ns
+            sp[5],                         // 18: sending lists ns
+            sp[11],                        // 19: submit lock wait ns
+            sp[12],                        // 20: card steps plan ns
+            sp[13],                        // 21: waiting for flights ns
+            sp[14],                        // 22: heaps & sweep ns
+            sp[15],                        // 23: waiting for heaps ns
+            after,                         // 24: post-send reset ns
+            fl[1],                         // 25: refresh spans
+            fl[2],                         // 26: refresh no-op spans
+            thin[0],                       // 27: VICTORY_THIN calls
+            thin[1],                       // 28: VICTORY_THIN cpu us (all threads)
+            get(&PREPARING[2]),            // 29: tex refresh us
         ])
     }
 
@@ -187,24 +208,406 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
     let (working, private) = process_memory();
     let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
-    let idle = (c[1] / 1e3).min(ms);
+    let gpu_wait = (c[1] / 1e3).min(ms);
+    let gpu_active = (ms - gpu_wait).max(0.0);
+    let gpu_pct = (gpu_active / ms.max(0.001) * 100.0).clamp(0.0, 100.0);
     let fps = 1e3 / ms.max(0.001);
+
+    let watch_ms = c[11] / 1e6;
+    let find_ms = c[12] / 1e6;
+    let ref_ms = c[14] / 1e6;
+    let copyfill_ms = c[15] / 1e6;
+    let snap_ms = c[16] / 1e6;
+    let upload_ms = c[17] / 1e6;
+    let send_ms = c[18] / 1e6;
+    let lock_wait_ms = c[19] / 1e6;
+    let plan_ms = c[20] / 1e6;
+    let flight_wait_ms = c[21] / 1e6;
+    let sweep_ms = c[22] / 1e6;
+    let heap_wait_ms = c[23] / 1e6;
+    let post_ms = c[24] / 1e6;
+
+    let prep_ms = watch_ms + (c[13] / 1e6) + snap_ms + upload_ms + send_ms + plan_ms + sweep_ms;
+    let cpu_gpu_wait = c[3] / 1e3;
+    let cpu_wait = cpu_gpu_wait + lock_wait_ms + flight_wait_ms + heap_wait_ms;
+    let cpu_active = (c[0] / 1e3).max(prep_ms + post_ms);
+    let (q_grd, _) = crate::watch::gfx09_quiet_stats();
+
     vec![
-        format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"),
+        format!("VICTORY-LSD PERF HUD (F3)  HUD {:.0} US", cost),
+        format!("FPS {fps:.1}  FRAME {ms:.1} MS  WORST {worst:.0} MS"),
         generated(fps, crate::streamline::shown_per_frame()),
-        format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
-        format!("SUBMIT BUSY {:.1}  WAITS FOR GPU {:.1}", c[0] / 1e3, c[3] / 1e3),
-        format!("GPU BUSY {:.1}  IDLE BEHIND US {:.1}", ms - idle, c[2] / 1e3),
-        if cfg!(feature = "diagnostics") {
-            format!("RECORDING {:.0} MS  COPY BACK {:.1}", c[9] / 1e6, c[5] / 1e3)
-        } else {
-            format!("COPY BACK {:.1} MS", c[5] / 1e3)
-        },
-        format!("MB UP {:.0}  TEXTURES {:.0}  BACK {:.0}", c[7] / 1e6, c[4] / 1e6, c[6] / 1e6),
-        format!("RAM {:.1} GB  IN MEMORY {:.1}", gb(private), gb(working)),
-        format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
-        format!("THIS PANEL {:.0} US A FRAME", cost),
+        "--------------------------------------------------".to_owned(),
+        format!("CPU ACTIVE {cpu_active:.1} MS  WAIT {cpu_wait:.1} MS (GPU {cpu_gpu_wait:.1})"),
+        format!("GPU ACTIVE {gpu_active:.1} MS  WAIT {gpu_wait:.1} MS ({gpu_pct:.0}% BUSY)"),
+        "--------------------------------------------------".to_owned(),
+        format!("PREP {prep_ms:.1} MS   POST-SEND {post_ms:.1} MS"),
+        format!(" WATCH     {watch_ms:.1} MS (FIND {find_ms:.1} MS)"),
+        format!(" REFRESH   {ref_ms:.1} MS ({:.0} SPANS, {:.0} SKIP)", c[25], c[26]),
+        format!(" UPLOAD    {upload_ms:.1} MS CARD + {copyfill_ms:.1} MS COPY/FILL"),
+        format!(" SWEEP     {sweep_ms:.1} MS HEAP + {heap_wait_ms:.1} MS WAIT"),
+        format!(" SEND/SNAP {send_ms:.1} MS SEND + {snap_ms:.1} MS SNAP"),
+        format!(" THIN CPU  {:.1} MS ALL THR  {:.0} CALLS", c[28] / 1e3, c[27]),
+        format!(" TEX/BACK  TEX {:.1}MS {:.1}MB  BACK {:.1}MS {:.1}MB", c[29] / 1e3, c[4] / 1e6, c[5] / 1e3, c[6] / 1e6),
+        "--------------------------------------------------".to_owned(),
+        format!("DRAWS {:.0}  DROP {:.0}  UP {:.0} MB  QGRD {}", c[10], c[8], c[7] / 1e6, q_grd),
+        format!("RAM {:.1}/{:.1}GB  VRAM {:.1}/{:.1}GB  SH {:.1}GB", gb(private), gb(working), gb(used), gb(budget), gb(shared)),
     ]
+}
+
+/// Alpha-blended semi-transparent RGBA overlay renderer for the F3 HUD.
+const OVERLAY_HLSL: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0, visibility=SHADER_VISIBILITY_VERTEX), DescriptorTable(SRV(t0, numDescriptors=1), visibility=SHADER_VISIBILITY_PIXEL), StaticSampler(s0, filter=FILTER_MIN_MAG_MIP_LINEAR, addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP)"
+cbuffer Rect : register(b0) { float4 rect; };
+Texture2D<float4> hud : register(t0);
+SamplerState pt : register(s0);
+struct V { float4 at : SV_Position; float2 uv : TEXCOORD0; };
+[RootSignature(RS)]
+V vs(uint id : SV_VertexID) {
+    V v;
+    v.uv = float2(id & 1, (id >> 1) & 1);
+    float2 p = lerp(rect.xy, rect.zw, v.uv);
+    v.at = float4(p, 0, 1);
+    return v;
+}
+[RootSignature(RS)]
+float4 ps(V v) : SV_Target {
+    return hud.SampleLevel(pt, v.uv, 0);
+}
+"#;
+
+fn painted_rgba(lines: &[String], shape: Shape, scale: u32, pitch: usize) -> Vec<u8> {
+    let (width, height) = size(shape, scale);
+    let mut out = vec![0u8; pitch * height as usize];
+    let bg: [u8; 4] = [10, 12, 18, 176];
+    let border: [u8; 4] = [72, 132, 188, 220];
+    let header: [u8; 4] = [110, 225, 255, 255];
+    let fg: [u8; 4] = [245, 248, 255, 255];
+    let dim: [u8; 4] = [115, 130, 150, 215];
+    let dots_w = width / scale;
+    let dots_h = height / scale;
+    for y in 0..dots_h {
+        let top = pitch * (y * scale) as usize;
+        let line_idx = y.checked_sub(RIM).map(|ry| ry / CELL.1);
+        let is_header = matches!(line_idx, Some(0 | 4 | 5));
+        let is_rule = matches!(line_idx, Some(3 | 6 | 15));
+        for x in 0..dots_w {
+            let is_border = x == 0 || y == 0 || x + 1 == dots_w || y + 1 == dots_h;
+            let colour = if is_border {
+                border
+            } else if lit(lines, shape, x, y) {
+                if is_header {
+                    header
+                } else if is_rule {
+                    dim
+                } else {
+                    fg
+                }
+            } else {
+                bg
+            };
+            for i in 0..scale {
+                let at = top + (x * scale + i) as usize * 4;
+                out[at..at + 4].copy_from_slice(&colour);
+            }
+        }
+        for i in 1..scale as usize {
+            out.copy_within(top..top + pitch, top + i * pitch);
+        }
+    }
+    out
+}
+
+struct AlphaOverlay {
+    shape: Shape,
+    format: DXGI_FORMAT,
+    scale: u32,
+    pitch: u32,
+    width: u32,
+    height: u32,
+    uploads: Vec<(ID3D12Resource, *mut u8)>,
+    tex: ID3D12Resource,
+    srv_heap: ID3D12DescriptorHeap,
+    rtv_heap: ID3D12DescriptorHeap,
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    turn: usize,
+    fresh: bool,
+    in_srv: bool,
+}
+
+// SAFETY: D3D12 objects are free-threaded; upload memory only written under presenter lock.
+unsafe impl Send for AlphaOverlay {}
+
+impl AlphaOverlay {
+    fn compile(entry: windows::core::PCSTR, target: windows::core::PCSTR) -> Option<windows::Win32::Graphics::Direct3D::ID3DBlob> {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::core::s;
+        let mut code = None;
+        unsafe {
+            D3DCompile(
+                OVERLAY_HLSL.as_ptr().cast(),
+                OVERLAY_HLSL.len(),
+                s!("hud_overlay"),
+                None,
+                None,
+                entry,
+                target,
+                0,
+                0,
+                &mut code,
+                None,
+            )
+            .ok()?;
+        }
+        code
+    }
+
+    fn new(host: &Host, shape: Shape, format: DXGI_FORMAT, scale: u32) -> Option<Self> {
+        use windows::core::s;
+        let (width, height) = size(shape, scale);
+        let pitch = (width * 4).next_multiple_of(256);
+        let bytes = u64::from(pitch) * u64::from(height);
+        let uploads = (0..UPLOADS).map(|_| host.upload_buffer(bytes)).collect::<Option<Vec<_>>>()?;
+
+        let heap_props = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let tex_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(width),
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        };
+        let mut tex: Option<ID3D12Resource> = None;
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &heap_props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &tex_desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut tex,
+                )
+                .ok()?;
+        }
+        let tex = tex?;
+
+        let srv_heap: ID3D12DescriptorHeap = unsafe {
+            host.device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .ok()?
+        };
+        let rtv_heap: ID3D12DescriptorHeap = unsafe {
+            host.device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                })
+                .ok()?
+        };
+        unsafe {
+            let srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV {
+                        MostDetailedMip: 0,
+                        MipLevels: 1,
+                        PlaneSlice: 0,
+                        ResourceMinLODClamp: 0.0,
+                    },
+                },
+            };
+            host.device
+                .CreateShaderResourceView(&tex, Some(&srv_desc), srv_heap.GetCPUDescriptorHandleForHeapStart());
+        }
+
+        let vs = Self::compile(s!("vs"), s!("vs_5_1"))?;
+        let ps = Self::compile(s!("ps"), s!("ps_5_1"))?;
+        let (root, pso) = unsafe {
+            let vs_bytes = std::slice::from_raw_parts(vs.GetBufferPointer().cast::<u8>(), vs.GetBufferSize());
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, vs_bytes).ok()?;
+            let mut blend = D3D12_BLEND_DESC::default();
+            blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                LogicOpEnable: false.into(),
+                SrcBlend: D3D12_BLEND_SRC_ALPHA,
+                DestBlend: D3D12_BLEND_INV_SRC_ALPHA,
+                BlendOp: D3D12_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D12_BLEND_ONE,
+                DestBlendAlpha: D3D12_BLEND_INV_SRC_ALPHA,
+                BlendOpAlpha: D3D12_BLEND_OP_ADD,
+                LogicOp: D3D12_LOGIC_OP_NOOP,
+                RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            };
+            let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                VS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: vs.GetBufferPointer(),
+                    BytecodeLength: vs.GetBufferSize(),
+                },
+                PS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: ps.GetBufferPointer(),
+                    BytecodeLength: ps.GetBufferSize(),
+                },
+                BlendState: blend,
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            desc.RTVFormats[0] = format;
+            let pso: ID3D12PipelineState = host.device.CreateGraphicsPipelineState(&desc).ok()?;
+            (root, pso)
+        };
+
+        Some(Self {
+            shape,
+            format,
+            scale,
+            pitch,
+            width,
+            height,
+            uploads,
+            tex,
+            srv_heap,
+            rtv_heap,
+            root,
+            pso,
+            turn: 0,
+            fresh: false,
+            in_srv: false,
+        })
+    }
+
+    fn write(&mut self, lines: &[String]) {
+        let picture = painted_rgba(lines, self.shape, self.scale, self.pitch as usize);
+        self.turn = (self.turn + 1) % UPLOADS;
+        // SAFETY: mapped upload buffer of the picture's size.
+        unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
+        self.fresh = true;
+    }
+
+    fn draw(
+        &mut self,
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        at: (u32, u32),
+        (screen_w, screen_h): (u32, u32),
+    ) {
+        if screen_w == 0 || screen_h == 0 || at.0 >= screen_w || at.1 >= screen_h {
+            return;
+        }
+        unsafe {
+            if std::mem::take(&mut self.fresh) {
+                if self.in_srv {
+                    list.ResourceBarrier(&[transition(
+                        &self.tex,
+                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                    )]);
+                }
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&self.uploads[self.turn].0),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                Width: self.width,
+                                Height: self.height,
+                                Depth: 1,
+                                RowPitch: self.pitch,
+                            },
+                        },
+                    },
+                };
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&self.tex),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                list.ResourceBarrier(&[transition(
+                    &self.tex,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                )]);
+                self.in_srv = true;
+            }
+            if !self.in_srv {
+                return;
+            }
+
+            list.ResourceBarrier(&[transition(
+                back,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+            )]);
+            let rtv = self.rtv_heap.GetCPUDescriptorHandleForHeapStart();
+            host.device.CreateRenderTargetView(back, None, rtv);
+            list.OMSetRenderTargets(1, Some(&rtv), false, None);
+            let vp = D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: screen_w as f32,
+                Height: screen_h as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            let sc = windows::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: screen_w as i32,
+                bottom: screen_h as i32,
+            };
+            list.RSSetViewports(&[vp]);
+            list.RSSetScissorRects(&[sc]);
+            list.SetGraphicsRootSignature(&self.root);
+            list.SetPipelineState(&self.pso);
+            list.SetDescriptorHeaps(&[Some(self.srv_heap.clone())]);
+            list.SetGraphicsRootDescriptorTable(1, self.srv_heap.GetGPUDescriptorHandleForHeapStart());
+            let draw_w = (self.width as f32) * 0.78;
+            let draw_h = (self.height as f32) * 0.78;
+            let x0 = (at.0 as f32 / screen_w as f32) * 2.0 - 1.0;
+            let y0 = 1.0 - (at.1 as f32 / screen_h as f32) * 2.0;
+            let x1 = ((at.0 as f32 + draw_w) / screen_w as f32) * 2.0 - 1.0;
+            let y1 = 1.0 - ((at.1 as f32 + draw_h) / screen_h as f32) * 2.0;
+            let rect = [x0.to_bits(), y0.to_bits(), x1.to_bits(), y1.to_bits()];
+            list.SetGraphicsRoot32BitConstants(0, 4, rect.as_ptr().cast(), 0);
+            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            list.DrawInstanced(4, 1, 0, 0);
+            list.ResourceBarrier(&[transition(
+                back,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+        }
+    }
 }
 
 /// The buffers of a box that size and format.
@@ -314,6 +717,7 @@ pub(super) struct Panel {
     before: Counters,
     lines: Vec<String>,
     changed: bool,
+    overlay: Option<AlphaOverlay>,
     buffers: Option<Buffers>,
     failed: bool,
 }
@@ -330,6 +734,7 @@ impl Panel {
             before: Counters::default(),
             lines: Vec::new(),
             changed: false,
+            overlay: None,
             buffers: None,
             failed: false,
         }
@@ -388,18 +793,30 @@ impl Panel {
         #[cfg(feature = "diagnostics")]
         let _ours = crate::replay::record::unrecorded();
         let scale = scale(height);
-        if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
+        let need_new = self.overlay.as_ref().is_none_or(|o| (o.format, o.scale) != (format, scale))
+            && self.buffers.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale));
+        if need_new {
             // (What the card may still read stays: a picture's size changes once or twice in a run.)
+            std::mem::forget(self.overlay.take());
             std::mem::forget(self.buffers.take());
-            self.buffers = Buffers::new(host, PANEL, format, scale);
-            self.failed = self.buffers.is_none();
+            self.overlay = AlphaOverlay::new(host, PANEL, format, scale);
+            if self.overlay.is_none() {
+                self.buffers = Buffers::new(host, PANEL, format, scale);
+            }
+            self.failed = self.overlay.is_none() && self.buffers.is_none();
             self.changed = true;
         }
-        let Some(buffers) = &mut self.buffers else { return };
-        if std::mem::take(&mut self.changed) {
-            buffers.write(&self.lines);
+        if let Some(overlay) = &mut self.overlay {
+            if std::mem::take(&mut self.changed) {
+                overlay.write(&self.lines);
+            }
+            overlay.draw(host, &list.list, back, (8 * scale, 8 * scale), (width, height));
+        } else if let Some(buffers) = &mut self.buffers {
+            if std::mem::take(&mut self.changed) {
+                buffers.write(&self.lines);
+            }
+            buffers.copy(&list.list, back, (0, 0), (width, height));
         }
-        buffers.copy(&list.list, back, (0, 0), (width, height));
         self.cost += began.elapsed();
     }
 }

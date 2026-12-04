@@ -297,13 +297,24 @@ impl Drop for StaticSamplers {
     }
 }
 
-/// `VICTORY_LIBRARY_STATIC_SAMPLERS=1`: pipelines with static samplers are
-/// loaded from and stored in the library too, as before.
+/// Whether pipelines with static samplers are loaded from and stored in the
+/// pipeline library.
+///
+/// Defaults to **ON** whenever deterministic static-sampler ordering
+/// (`VICTORY_SAMPLER_ORDER`, on by default) is active, so warmed pipelines
+/// with static samplers hit `host-pipelines.bin` automatically.
+/// Set `VICTORY_LIBRARY_STATIC_SAMPLERS=0` to opt out.
 fn static_samplers_kept() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS").is_some_and(|v| v == "1")
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS") {
+        Some(v) => v != "0",
+        None => std::env::var_os("VICTORY_SAMPLER_ORDER").is_none_or(|v| v != "0"),
     })
+}
+
+/// Public query for startup cache diagnostics.
+pub(crate) fn static_samplers_enabled() -> bool {
+    static_samplers_kept()
 }
 
 /// Names the pipeline this thread makes next.
@@ -416,7 +427,77 @@ pub(crate) fn removal_note() -> String {
 /// Called once a second by the sweep; does its work on a thread of its own
 /// (hundreds of thousands of pages), once after each burst of loads.
 /// `VICTORY_LIBRARY_TRIM=0`: the pages stay until Windows takes them.
+/// Victory-LSD (`VICTORY_LSD_NVPH_TRIM=1`): periodically call `VirtualUnlock`
+/// on NVIDIA's mapped `*.nvph` shader-cache views (`~6 GB` virtual, `~840 MB`
+/// resident Working Set) on a background thread so clean driver cache pages
+/// leave physical RAM immediately without touching the pagefile.
+fn trim_nvph() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_LSD_NVPH_TRIM").is_some_and(|v| v == "1")) {
+        return;
+    }
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    let now = crate::host::now_ms();
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now < 15_000 || now < last + 15_000 || RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    LAST_MS.store(now, Ordering::Relaxed);
+    let work = move || {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery, VirtualUnlock,
+        };
+        use windows_sys::Win32::System::ProcessStatus::K32GetMappedFileNameW;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        let proc = unsafe { GetCurrentProcess() };
+        let mut addr = 0usize;
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let mut name_buf = [0u16; 512];
+        let mut regions = 0u64;
+        let mut bytes = 0u64;
+        while unsafe { VirtualQuery(addr as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } != 0 {
+            if mbi.State == MEM_COMMIT && mbi.Type == MEM_MAPPED && mbi.RegionSize >= (1 << 20) {
+                let n = unsafe { K32GetMappedFileNameW(proc, mbi.BaseAddress, name_buf.as_mut_ptr(), name_buf.len() as u32) } as usize;
+                if n >= 5 {
+                    let tail = &name_buf[n - 5..n];
+                    // ".nvph" case-insensitive
+                    if tail[0] == b'.' as u16
+                        && (tail[1] | 0x20) == b'n' as u16
+                        && (tail[2] | 0x20) == b'v' as u16
+                        && (tail[3] | 0x20) == b'p' as u16
+                        && (tail[4] | 0x20) == b'h' as u16
+                    {
+                        // SAFETY: unlocking clean mapped file pages removes them from WS safely.
+                        unsafe { VirtualUnlock(mbi.BaseAddress, mbi.RegionSize) };
+                        regions += 1;
+                        bytes += mbi.RegionSize as u64;
+                    }
+                }
+            }
+            let next = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+            if next <= addr {
+                break;
+            }
+            addr = next;
+        }
+        if bytes > 0 {
+            tracing::info!(
+                target: "victory_gpu::host",
+                regions,
+                mb = format_args!("{:.1}", bytes as f64 / (1024.0 * 1024.0)),
+                "[LSD-NVPH-TRIM] unlocked NVIDIA .nvph shader cache pages from Working Set"
+            );
+        }
+        RUNNING.store(false, Ordering::Release);
+    };
+    if std::thread::Builder::new().name("victory-nvph-trim".into()).spawn(work).is_err() {
+        RUNNING.store(false, Ordering::Release);
+    }
+}
+
 pub(crate) fn trim() {
+    trim_nvph();
     static ON: OnceLock<bool> = OnceLock::new();
     let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
     if at == 0
@@ -685,7 +766,13 @@ pub(crate) fn save(now: bool) {
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        let every = if crate::residency::pressured() { SAVE_EVERY_PRESSURED } else { SAVE_EVERY };
+        let every = if std::env::var_os("VICTORY_LIBRARY_SAVE_BUSY_S").is_some() {
+            SAVE_EVERY
+        } else if crate::residency::pressured() {
+            SAVE_EVERY_PRESSURED
+        } else {
+            SAVE_EVERY
+        };
         if !now && last.is_some_and(|t| t.elapsed() < every) {
             return;
         }
@@ -927,13 +1014,15 @@ mod tests {
         assert_ne!(a, name("graphics", b"root", &[b"vsp", b"s"], "state"));
     }
 
-    /// A pipeline with static samplers is made, not looked up in the library
-    /// (with or without a host); the guard gives the setting back.
+    /// When `STATIC_SAMPLERS` is set (i.e. static samplers are opted out of
+    /// the library), a pipeline is made rather than looked up; the guard
+    /// restores the previous setting on drop.
     #[test]
-    fn pipelines_with_static_samplers_skip_the_library() {
+    fn static_samplers_guard_restores_and_skips_when_disabled() {
         let looked = std::cell::Cell::new(false);
         {
-            let _guard = with_static_samplers(true);
+            let prev = STATIC_SAMPLERS.replace(true);
+            let _restore = StaticSamplers(prev);
             let made = pipeline(
                 "with static samplers",
                 |_, _| {

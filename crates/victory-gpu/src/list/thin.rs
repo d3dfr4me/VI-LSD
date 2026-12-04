@@ -188,6 +188,10 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// recordings let go of in the middle.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
 static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Zero-overhead (gated by `VICTORY_LSD_XRAY=1`) per-opcode call count & ns.
+const PROF_OPS: usize = 64;
+static OP_CALLS: [AtomicU64; PROF_OPS] = [const { AtomicU64::new(0) }; PROF_OPS];
+static OP_NS: [AtomicU64; PROF_OPS] = [const { AtomicU64::new(0) }; PROF_OPS];
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -350,6 +354,37 @@ fn start() {
     tracing::info!(threads, "list calls are written down and translated by threads of ours (VICTORY_THIN=1)");
 }
 
+/// Whether `victory-submit` steals & translates queued thin recordings instead
+/// of sleeping while waiting for `victory-list-*` workers (`VICTORY_LSD_SUBMIT_STEAL=1`).
+pub(crate) fn submit_steal_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_SUBMIT_STEAL").is_some_and(|v| v == "1"))
+}
+
+/// Steals one queued recording from `READY` — prioritizing any recording in
+/// `targets` (the head-of-line submission `victory-submit` is waiting on) —
+/// and translates it on the calling thread. Returns `true` if work was stolen.
+pub(crate) fn steal_one(targets: &[Arc<Recording>]) -> bool {
+    let stolen = {
+        let mut ready = held(&READY);
+        if ready.is_empty() {
+            None
+        } else if let Some(pos) = ready
+            .iter()
+            .position(|r| targets.iter().any(|t| !t.done() && Arc::ptr_eq(r, t)))
+        {
+            ready.remove(pos)
+        } else {
+            ready.pop_front()
+        }
+    };
+    let Some(recording) = stolen else {
+        return false;
+    };
+    recording.run();
+    true
+}
+
 /// The recordings of submitted lists, in order (one that was not begun is left
 /// out).
 pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
@@ -366,6 +401,14 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
         .collect()
 }
 
+/// Non-destructive peek of `(calls, total_cpu_us)` for the F3 stats panel.
+pub(crate) fn peek_stats() -> [u64; 2] {
+    if !wanted() || !on() {
+        return [0, 0];
+    }
+    [STATS[0].load(Relaxed), STATS[1].load(Relaxed)]
+}
+
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
     if !wanted() || !on() {
@@ -380,6 +423,83 @@ pub(crate) fn line(frames: f64) {
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3]
     );
+    if crate::lsd_xray::on() {
+        let mut entries: Vec<(usize, u64, u64)> = (0..PROF_OPS)
+            .filter_map(|op| {
+                let c = OP_CALLS[op].swap(0, Relaxed);
+                let ns = OP_NS[op].swap(0, Relaxed);
+                (c > 0).then_some((op, c, ns))
+            })
+            .collect();
+        entries.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+        let top: Vec<String> = entries
+            .iter()
+            .take(10)
+            .map(|&(op, c, ns)| {
+                format!(
+                    "{}={:.1}ms({:.0})",
+                    op_name(op as u64),
+                    ns as f64 / 1e6 / frames,
+                    c as f64 / frames
+                )
+            })
+            .collect();
+        if !top.is_empty() {
+            tracing::info!("[LSD-THIN-PROF] {}", top.join(" | "));
+        }
+    }
+}
+
+fn op_name(op: u64) -> &'static str {
+    match op {
+        n if n == Plain::TOPOLOGY as u64 => "TOPO",
+        n if n == Plain::STENCIL_REF as u64 => "STENCIL",
+        n if n == Plain::DEPTH_BOUNDS as u64 => "DBNDS",
+        n if n == Plain::COMPUTE_TABLE as u64 => "C_TBL",
+        n if n == Plain::GRAPHICS_TABLE as u64 => "G_TBL",
+        n if n == Plain::COMPUTE_CONSTANT as u64 => "C_C32",
+        n if n == Plain::GRAPHICS_CONSTANT as u64 => "G_C32",
+        n if n == Plain::COMPUTE_VIEW as u64 => "C_VIEW",
+        n if n == Plain::GRAPHICS_VIEW as u64 => "G_VIEW",
+        n if n == Plain::SET_PIPELINE as u64 => "PSO",
+        n if n == Plain::DRAW as u64 => "DRAW",
+        n if n == Plain::DRAW_INDEXED as u64 => "DRAW_IDX",
+        n if n == Plain::DISPATCH as u64 => "DISP",
+        n if n == Plain::DISPATCH_X as u64 => "DISP_X",
+        n if n == Plain::DISPATCH_MESH as u64 => "MESH",
+        n if n == Plain::DISPATCH_MESH_X as u64 => "MESH_X",
+        n if n == Plain::COPY_BUFFER as u64 => "CPY_BUF",
+        n if n == Plain::COPY_RESOURCE as u64 => "CPY_RES",
+        n if n == Plain::COPY_RESOURCE_X as u64 => "CPY_RX",
+        n if n == Plain::COPY_MEMORY as u64 => "CPY_MEM",
+        n if n == Plain::RESOLVE as u64 => "RESOLVE",
+        n if n == Plain::RESOLVE_QUERIES as u64 => "RES_Q",
+        n if n == Plain::EXECUTE_INDIRECT as u64 => "EXEC_IND",
+        n if n == Plain::WRITE32 as u64 => "WR32",
+        n if n == Plain::WRITE64 as u64 => "WR64",
+        n if n == Plain::WAIT_VALUE as u64 => "WAIT32",
+        n if n == Plain::WAIT_VALUE64 as u64 => "WAIT64",
+        n if n == Plain::SYNC as u64 => "SYNC",
+        RESET => "RESET",
+        CLOSE => "CLOSE",
+        UPLOAD => "UPLOAD",
+        BARRIER => "BARR",
+        BARRIER_GROUPS => "BARR_G",
+        VIEWPORTS => "VP",
+        SCISSORS => "SCIS",
+        BLEND_FACTOR => "BLEND",
+        HEAPS => "HEAPS",
+        COMPUTE_CONSTANTS => "C_C32S",
+        GRAPHICS_CONSTANTS => "G_C32S",
+        INDEX_BUFFER => "IB",
+        VERTEX_BUFFERS => "VB",
+        TARGETS => "RTV",
+        CLEAR_RTV => "CLR_RTV",
+        CLEAR_DSV => "CLR_DSV",
+        COPY_TEXTURE => "CPY_TEX",
+        EXTERNAL => "EXT",
+        _ => "OTH",
+    }
 }
 
 #[inline]
@@ -724,9 +844,11 @@ extern "system" fn copy_texture_region_x(
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
+    let prof = crate::lsd_xray::on();
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
     while i < stream.len() {
+        let t0 = prof.then(std::time::Instant::now);
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
@@ -734,12 +856,21 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if calls % 64 == 0 {
             skip = left();
         }
+        let record_prof = |t0: Option<std::time::Instant>, op: u64| {
+            if let Some(t) = t0
+                && (op as usize) < PROF_OPS
+            {
+                OP_CALLS[op as usize].fetch_add(1, Relaxed);
+                OP_NS[op as usize].fetch_add(t.elapsed().as_nanos() as u64, Relaxed);
+            }
+        };
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
             let block = *unsafe { Box::from_raw(w[0] as *mut Upload) };
             // SAFETY: a list of ours.
             let uploads = unsafe { &(*list.cast::<List>()).uploads };
             held(uploads).push(block);
+            record_prof(t0, op);
             continue;
         }
         if op == EXTERNAL {
@@ -749,12 +880,14 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             if !skip {
                 super::run_external(list, work);
             }
+            record_prof(t0, op);
             continue;
         }
         if skip && op != CLOSE && op != RESET {
             continue;
         }
         if run_plain(op, list, w) {
+            record_prof(t0, op);
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
@@ -839,6 +972,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             }
             _ => {}
         }
+        record_prof(t0, op);
     }
     (calls, closed)
 }

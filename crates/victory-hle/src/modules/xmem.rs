@@ -642,6 +642,17 @@ impl Shown {
         }
     }
 
+    /// Whether any guest view currently maps `slice` (zero-allocation check).
+    fn is_shown(&self, slice: &Slice) -> bool {
+        let section = Arc::as_ptr(&slice.section) as usize;
+        if self.pages.get(&(section, slice.index)).is_some_and(|v| !v.is_empty()) {
+            return true;
+        }
+        self.long
+            .iter()
+            .any(|&(_, len, of, index)| of == section && (index..index + len / PAGE).contains(&slice.index))
+    }
+
     /// Where the title sees the page at `slice`: addresses and bytes.
     fn at(&self, slice: &Slice) -> Vec<(usize, usize)> {
         let section = Arc::as_ptr(&slice.section) as usize;
@@ -806,6 +817,85 @@ pub extern "system" fn XMemAllocatePhysicalPages(
 /// them with `<< 4` (128 GiB of pages at most).
 const FRAMES: usize = PAGE >> 12;
 
+/// Victory-LSD (`VICTORY_LSD_XMEM_DISCARD=1`): when `XMemFreePhysicalPages`
+/// frees committed 64 KiB pages that are no longer mapped in any guest view,
+/// call `DiscardVirtualMemory` + `VirtualUnlock` on their `Section::window`
+/// backing so Windows immediately drops them from RAM without paging to disk.
+fn xmem_discard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_XMEM_DISCARD").is_some_and(|v| v == "1"))
+}
+
+fn discard_freed_slices(gone: &[Slice]) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, VirtualUnlock};
+    if gone.is_empty() {
+        return;
+    }
+    let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+    let mut pages: Vec<(usize, usize)> = Vec::new();
+    for slice in gone {
+        let committed = (slice.section.committed[slice.index / 64].load(Ordering::Acquire) >> (slice.index % 64)) & 1 != 0;
+        if !committed || shown.is_shown(slice) {
+            continue;
+        }
+        if let Some(&base) = slice.section.window.get()
+            && base != 0
+        {
+            pages.push((base, slice.index));
+        }
+    }
+    drop(shown);
+    if pages.is_empty() {
+        return;
+    }
+    pages.sort_unstable();
+    let mut discarded_pages = 0u64;
+    let mut i = 0;
+    while i < pages.len() {
+        let (base, start_idx) = pages[i];
+        let mut end_idx = start_idx + 1;
+        i += 1;
+        while i < pages.len() && pages[i].0 == base && pages[i].1 == end_idx {
+            end_idx += 1;
+            i += 1;
+        }
+        let addr = (base + start_idx * PAGE) as *mut c_void;
+        let len = (end_idx - start_idx) * PAGE;
+        // SAFETY: `gone` keeps `Arc<Section>` alive (so `window` stays mapped),
+        // the pages are committed, removed from `table.pages`, and not mapped
+        // in any guest view (`!shown.is_shown`).
+        unsafe {
+            let _ = DiscardVirtualMemory(addr, len);
+            let _ = VirtualUnlock(addr.cast_const(), len);
+        }
+        discarded_pages += (end_idx - start_idx) as u64;
+    }
+    if discarded_pages > 0 {
+        static TOTAL_PAGES: AtomicU64 = AtomicU64::new(0);
+        static TOTAL_CALLS: AtomicU64 = AtomicU64::new(0);
+        static LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+        let total = TOTAL_PAGES.fetch_add(discarded_pages, Ordering::Relaxed) + discarded_pages;
+        let calls = TOTAL_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        let now = {
+            static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+        };
+        let last = LAST_LOG_MS.load(Ordering::Relaxed);
+        if (last == 0 || now >= last + 15_000)
+            && LAST_LOG_MS.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            tracing::info!(
+                target: "victory_gpu::host",
+                calls,
+                pages = total,
+                mb = format_args!("{:.1}", (total * PAGE as u64) as f64 / (1024.0 * 1024.0)),
+                "[LSD-XMEM-DISCARD] discarded freed guest physical pages"
+            );
+        }
+    }
+}
+
 /// Pages still mapped stay readable through their views until unmapped.
 pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> BOOL {
     if victory_gpu::lsd_xray::on() {
@@ -820,6 +910,9 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
+    if xmem_discard_on() {
+        discard_freed_slices(&gone);
+    }
     drop(gone);
     1
 }
@@ -1312,6 +1405,18 @@ pub extern "system" fn XMemMapPhysicalPages(
     map_pages(address, n, pages, lazy_views() || soft_views() & SOFT_POOL != 0)
 }
 
+/// Fires `push_unmapped` AFTER `physical` and `_changing` locks are dropped
+/// (declared before them so Rust drops it last on every return path).
+struct UnmapNotifyGuard(Option<(u64, u64)>);
+
+impl Drop for UnmapNotifyGuard {
+    fn drop(&mut self) {
+        if let Some((addr, len)) = self.0 {
+            victory_gpu::lsd_xray::push_unmapped(addr, len);
+        }
+    }
+}
+
 /// [`XMemMapPhysicalPages`]; `lazy`: views are mapped on the host when first
 /// touched ([`lazy_views`], [`soft_views`]).
 fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) -> *mut c_void {
@@ -1328,6 +1433,7 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
+    let mut unmap_guard = UnmapNotifyGuard(None);
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
@@ -1339,13 +1445,11 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
-    unmap(&mut physical, base, n * PAGE);
+    let had_views = unmap(&mut physical, base, n * PAGE);
+    if victory_gpu::lsd_xray::unmap_evict_on() && (pages.is_none() || had_views) {
+        unmap_guard.0 = Some((base as u64, (n * PAGE) as u64));
+    }
     let Some(pages) = pages else {
-        drop(physical);
-        drop(_changing);
-        if victory_gpu::lsd_xray::unmap_evict_on() {
-            victory_gpu::lsd_xray::push_unmapped(base as u64, (n * PAGE) as u64);
-        }
         return address;
     };
     let slices: Vec<Option<Slice>> = {
@@ -1438,17 +1542,16 @@ fn alias_as(to: u64, from: u64, len: u64, runs_in_one: bool, lazy: bool) -> bool
     let (to, from, len) = (to as usize, from as usize, len as usize);
     let lazy = lazy.then_some(Soft::NotedCopies);
     let _busy = Busy::begin();
+    let mut unmap_guard = UnmapNotifyGuard(None);
     // As in `XMemMapPhysicalPages`: no read in place meets the gap (taken
     // before the views, as there).
     let _changing = victory_gpu::title_memory_remapping();
     let mut physical = physical();
-    unmap(&mut physical, to, len);
+    let had_views = unmap(&mut physical, to, len);
+    if victory_gpu::lsd_xray::unmap_evict_on() && (from == 0 || had_views) {
+        unmap_guard.0 = Some((to as u64, len as u64));
+    }
     if from == 0 {
-        drop(physical);
-        drop(_changing);
-        if victory_gpu::lsd_xray::unmap_evict_on() {
-            victory_gpu::lsd_xray::push_unmapped(to as u64, len as u64);
-        }
         return true;
     }
     // A range mapped onto itself (shifted) is looked up page by page as it
@@ -2157,13 +2260,13 @@ fn commit_limit_message(
 }
 
 /// Returns `[base, base + len)` to placeholders; views reaching past it
-/// are mapped again outside it.
-fn unmap(physical: &mut Physical, base: usize, len: usize) {
+/// are mapped again outside it. Returns `true` if any existing view overlapped.
+fn unmap(physical: &mut Physical, base: usize, len: usize) -> bool {
     // No bytes: no view to return. The search below would still find the
     // view holding `base` and cut it in two there, and its range of views
     // starting inside would run backwards (which `BTreeMap` panics on).
     if len == 0 {
-        return;
+        return false;
     }
     let end = base + len;
     // Views do not overlap: the one holding `base`, then those starting
@@ -2178,6 +2281,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         .into_iter()
         .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
         .collect();
+    let had_views = !hit.is_empty();
     for at in hit {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
@@ -2226,6 +2330,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             map(physical, end, at + size - end, Slice { index, ..slice });
         }
     }
+    had_views
 }
 
 /// Whether the title's own mapping calls (`XMemMapPhysicalPages`) map

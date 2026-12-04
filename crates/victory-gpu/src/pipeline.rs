@@ -54,16 +54,32 @@ pub(crate) struct ComputeHead {
     stage: Bytecode,
 }
 
+/// Victory-LSD (`VICTORY_LSD_SHADER_TRIM=1`): drop raw Xbox shader container
+/// bytes (`Shader::container`) for graphics shaders once translated, freeing
+/// ~150-200 MB of permanent heap RAM.
+#[cfg(windows)]
+fn shader_trim_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_SHADER_TRIM").is_some_and(|v| v == "1"))
+}
+
 /// A shader container a title passed, shared by every pipeline with the
 /// same bytes.
 pub(crate) struct Shader {
     pub(crate) stage: &'static str,
+    /// Full BLAKE3 hash of the original container bytes.
+    pub(crate) full_hash: [u8; 32],
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    container: Vec<u8>,
+    /// Original container byte length (preserved even if `container` is trimmed).
+    pub(crate) container_len: usize,
+    container: Mutex<Vec<u8>>,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// Its part in the light probe (`crate::lightprobe`).
+    #[cfg(windows)]
+    pub(crate) probe: Option<crate::lightprobe::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -112,10 +128,16 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
             Arc::new(Shader {
                 stage,
+                full_hash: *full.as_bytes(),
                 hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
+                container_len: bytes.len(),
+                container: Mutex::new(bytes.to_vec()),
                 #[cfg(windows)]
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                #[cfg(windows)]
+                probe: crate::lightprobe::on()
+                    .then(|| crate::lightprobe::role(bytes))
+                    .flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
@@ -127,6 +149,11 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 #[cfg(windows)]
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
+    /// DXIL bytecode (moved out of `host.dxil` so `VICTORY_LSD_DXIL_TRIM=1`
+    /// can drop it from RAM once PSOs are built and reload from `cache_path`
+    /// on the rare miss).
+    dxil_buf: Mutex<Vec<u8>>,
+    cache_path: Option<std::path::PathBuf>,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
     pub(crate) used: Vec<victory_shader::UsedResource>,
@@ -142,27 +169,77 @@ pub(crate) struct Translated {
 }
 
 #[cfg(windows)]
+impl Translated {
+    /// Returns the translated DXIL bytecode, reloading from the on-disk shader
+    /// cache if it was trimmed by `VICTORY_LSD_DXIL_TRIM=1`.
+    pub(crate) fn dxil_bytes(&self) -> Vec<u8> {
+        {
+            let guard = self.dxil_buf.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.is_empty() {
+                return guard.clone();
+            }
+        }
+        if let Some(path) = self.cache_path.as_deref()
+            && let Some(bytes) = crate::shader_cache::reload_dxil(path)
+        {
+            return bytes;
+        }
+        Vec::new()
+    }
+}
+
+#[cfg(windows)]
 impl Shader {
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container);
+                let bytes = self.container.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let done = translate(&bytes);
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &bytes);
                     if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), t.dxil_bytes());
                     }
                 }
                 if let Ok(t) = &done {
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    let dlen = t.dxil_buf.lock().unwrap_or_else(|e| e.into_inner()).len() as u64;
+                    KEPT[3].fetch_add(dlen, std::sync::atomic::Ordering::Relaxed);
+                }
+                if shader_trim_on() && self.stage != "compute" {
+                    let mut c = self.container.lock().unwrap_or_else(|e| e.into_inner());
+                    let freed = c.capacity() as u64;
+                    if freed > 0 {
+                        *c = Vec::new();
+                        static TRIMMED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        static LAST_LOG_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let total = TRIMMED_BYTES.fetch_add(freed, std::sync::atomic::Ordering::Relaxed) + freed;
+                        let now = crate::host::now_ms();
+                        let last = LAST_LOG_MS.load(std::sync::atomic::Ordering::Relaxed);
+                        if now >= last + 15_000
+                            && LAST_LOG_MS
+                                .compare_exchange(
+                                    last,
+                                    now,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                )
+                                .is_ok()
+                        {
+                            tracing::info!(
+                                target: "victory_gpu::host",
+                                freed_mb = format_args!("{:.1}", total as f64 / (1024.0 * 1024.0)),
+                                "[LSD-SHADER-TRIM] freed raw shader containers"
+                            );
+                        }
+                    }
                 }
                 match &done {
                     Ok(t) => tracing::info!(
@@ -190,7 +267,11 @@ impl Shader {
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
-        let c = Container::parse(&self.container).ok()?;
+        let bytes = self.container.lock().unwrap_or_else(|e| e.into_inner());
+        if bytes.is_empty() {
+            return None;
+        }
+        let c = Container::parse(&bytes).ok()?;
         let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
         victory_shader::native_programs(part.data).ok()
     }
@@ -206,7 +287,8 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let (mut host, cache_path) = crate::shader_cache::host_shader_with_path(container)?;
+    let dxil = std::mem::take(&mut host.dxil);
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -226,6 +308,8 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     let tables = crate::draw::TablePlan::new(&used, &host.root_indexed_views);
     Ok(Translated {
         host,
+        dxil_buf: Mutex::new(dxil),
+        cache_path,
         threads,
         used,
         tables,
@@ -285,7 +369,8 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
+    let bytes = shader.container.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(c) = Container::parse(&bytes) else {
         return false;
     };
     c.part(FourCC::DXIL)
@@ -444,7 +529,7 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container_len, hash = %shader.hash, "first bind");
     }
 }
 
@@ -773,11 +858,63 @@ mod make;
 #[cfg(windows)]
 pub(crate) mod samplers;
 
+/// Victory-LSD (`VICTORY_LSD_DXIL_TRIM=1`): periodically drop cached DXIL
+/// bytecodes from RAM for shaders that have an on-disk `shader_cache` entry,
+/// freeing ~100-250 MB of heap RAM (reloaded transparently on a cold PSO miss).
+#[cfg(windows)]
+fn trim_dxil() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_LSD_DXIL_TRIM").is_some_and(|v| v == "1")) {
+        return;
+    }
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now < 15_000 || now < last + 15_000 {
+        return;
+    }
+    if LAST_MS.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let shaders: Vec<Arc<Shader>> = {
+        let Ok(guard) = SHADERS.try_lock() else { return };
+        guard.as_ref().map(|m| m.values().cloned().collect()).unwrap_or_default()
+    };
+    let mut freed = 0u64;
+    let mut count = 0u64;
+    for s in shaders {
+        let Some(Some(t)) = s.translated.get() else { continue };
+        if t.cache_path.is_none() {
+            continue;
+        }
+        if let Ok(mut buf) = t.dxil_buf.try_lock()
+            && !buf.is_empty()
+        {
+            freed += buf.capacity() as u64;
+            count += 1;
+            *buf = Vec::new();
+        }
+    }
+    if freed > 0 {
+        static TOTAL_FREED: AtomicU64 = AtomicU64::new(0);
+        let total = TOTAL_FREED.fetch_add(freed, Ordering::Relaxed) + freed;
+        tracing::info!(
+            target: "victory_gpu::host",
+            count,
+            freed_mb = format_args!("{:.1}", freed as f64 / (1024.0 * 1024.0)),
+            total_mb = format_args!("{:.1}", total as f64 / (1024.0 * 1024.0)),
+            "[LSD-DXIL-TRIM] freed translated DXIL bytecodes from RAM"
+        );
+    }
+}
+
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.
 #[cfg(windows)]
 pub(crate) fn trim_library() {
     library::trim();
+    trim_dxil();
 }
 
 /// The pipeline library's part of the report when the host device is
@@ -794,9 +931,16 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     library::use_pipeline_cache(dir);
 }
 
-/// Saves the pipeline cache now if anything was added (at the end of a run).
+#[cfg(windows)]
+pub(crate) fn static_samplers_enabled() -> bool {
+    library::static_samplers_enabled()
+}
+
+/// Saves the pipeline cache and any buffered known pipelines now (at the end
+/// of a run).
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
+    known::flush();
     library::save(true);
 }
 
@@ -819,7 +963,7 @@ mod tests {
         pipeline(p)
             .shaders
             .iter()
-            .map(|s| (s.stage, s.container.clone()))
+            .map(|s| (s.stage, s.container.lock().unwrap_or_else(|e| e.into_inner()).clone()))
             .collect()
     }
 

@@ -483,6 +483,15 @@ fn batches() -> u8 {
     })
 }
 
+/// Victory-LSD (`VICTORY_LSD_DIRECT_CBV=1`): when a descriptor table fits inside
+/// `0..host.count()` and all its CBVs are already 256-byte aligned inside a live
+/// `Shadow` buffer, bind the table directly via `table_entry()` instead of
+/// snapshotting all `n` descriptors into dynamic slots + `Step::Fill`.
+fn direct_cbv_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_DIRECT_CBV").is_some_and(|v| v == "1"))
+}
+
 /// Victory-LSD (`VICTORY_LSD_DIRECT_CACHE=1`): per-list L1 direct-mapped cache
 /// for read-only SRV `table_entry()` calls (62k/frame, 7.5s/15s in LSD-TABLES).
 fn direct_cache_on() -> bool {
@@ -490,31 +499,45 @@ fn direct_cache_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_DIRECT_CACHE").is_some_and(|v| v == "1"))
 }
 
+const DIRECT_CACHE_SIZE: usize = 2048;
+
 #[derive(Clone, Copy, Default)]
 struct DirectCacheEntry {
     handle: u64,
     words: [u32; 3],
     epoch: u64,
+    rid: u64,
+    generation: u64,
     tested_depth: usize,
     depth_hit: bool,
+    static_tex: bool,
+    buf_srv: bool,
 }
 
-struct DirectCache([DirectCacheEntry; 256]);
+struct DirectCache {
+    entries: Box<[DirectCacheEntry; DIRECT_CACHE_SIZE]>,
+    generation: u64,
+}
 
 impl Default for DirectCache {
     fn default() -> Self {
-        Self([DirectCacheEntry::default(); 256])
+        Self {
+            entries: Box::new([DirectCacheEntry::default(); DIRECT_CACHE_SIZE]),
+            generation: 1,
+        }
     }
 }
 
 impl DirectCache {
     #[inline]
     fn clear(&mut self) {
-        for e in &mut self.0 {
-            e.handle = 0;
-        }
+        self.generation = self.generation.wrapping_add(1);
     }
 }
+
+/// X-Ray counters for `table_entry()` (`direct` path):
+/// `[0]` = DirectCache hits, `[1]` = direct CBV calls, `[2]` = direct CBV mirror misses (new descriptor made).
+static DIRECT_PROF: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// Victory-LSD (`VICTORY_LSD_KEEP_INDIRECT_BATCH=1`): keep open indirect clamp
 /// batches across graphics/mesh draws with UAV stores until an explicit barrier
@@ -673,6 +696,11 @@ pub(crate) struct State {
     /// `host_roots[c]` changes.
     bound_root_gpu: [[u64; 16]; 2],
     bound_root_consts: [RootConstCache; 2],
+    /// Per-(reset_id, epoch) 4 KiB page cache of already-refreshed indirect
+    /// argument buffers, avoiding 1M+/15s redundant `defer_refresh` mutex locks.
+    ind_ref_key: (u64, u64),
+    ind_ref_pages: [(u64, u64); 8],
+    ind_ref_next: usize,
 }
 
 impl Drop for State {
@@ -1344,6 +1372,78 @@ const TABLES: usize = 3;
 
 /// The pass over the buffer views of `heap` that shaders pick by index
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
+/// Victory-LSD (`VICTORY_LSD_ASYNC_HEAP_TEX=1`): offload normal per-frame
+/// `heap_textures` passes from thin worker threads onto a dedicated background
+/// `victory-tex` thread, submitting any recorded re-upload list asynchronously
+/// via `queue::submit_internal` (`execute_late`). Synchronous decoration bakes
+/// still run inline on their own `bake_list` and serialize via `TEX_PASS_LOCK`.
+///
+/// Values: `1` (enabled, recommended in `--champ`) or `0`/unset (disabled).
+/// Effect (2026-12-04, `champ-async-heap-tex`): drops thin-worker inline
+/// `heap_textures` stall from `10–21 ms/f` to `0.0 ms/f` and submit `tex` prep
+/// from `3.5` to `1.2 ms/f` at full streaming speed; neutral on saturated 6C
+/// CPUs, beneficial on 8C+ CPUs.
+fn async_heap_tex_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_ASYNC_HEAP_TEX").is_some_and(|v| v == "1"))
+}
+
+static TEX_PASS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
+fn wake_async_heap_tex(at: usize, gpu: u64) {
+    struct Slot {
+        pending: std::sync::Mutex<Option<(usize, u64)>>,
+        wake: std::sync::Condvar,
+    }
+    static WORKER: std::sync::OnceLock<&'static Slot> = std::sync::OnceLock::new();
+    let slot = *WORKER.get_or_init(|| {
+        let slot: &'static Slot = Box::leak(Box::new(Slot {
+            pending: std::sync::Mutex::new(None),
+            wake: std::sync::Condvar::new(),
+        }));
+        let _ = std::thread::Builder::new().name("victory-tex".into()).spawn(move || {
+            crate::queue::no_drain_here();
+            let mut cached: Option<HostList> = None;
+            loop {
+                let (at, gpu) = {
+                    let mut p = slot.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(work) = p.take() {
+                            break work;
+                        }
+                        p = slot.wake.wait(p).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let Some(bg_list) = cached.take().or_else(crate::list::fresh_list) else {
+                    continue;
+                };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _guard = TEX_PASS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    crate::descriptor::with_heap(at, |heap| {
+                        if let Some(host) = heap.host().filter(|h| h.strides_gpu() == Some(gpu)) {
+                            let _ = State::heap_textures_inner(&bg_list, heap, host, None);
+                        }
+                    });
+                }));
+                if bg_list.has_recorded_work() {
+                    bg_list.close();
+                    crate::queue::submit_internal(bg_list);
+                } else {
+                    cached = Some(bg_list);
+                }
+            }
+        });
+        slot
+    });
+    let mut p = slot.pending.lock().unwrap_or_else(|e| e.into_inner());
+    *p = Some((at, gpu));
+    slot.wake.notify_one();
+}
+
+#[cfg(not(windows))]
+fn wake_async_heap_tex(_at: usize, _gpu: u64) {}
+
 /// they show are to be refreshed.
 fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap, frame: u64) -> Vec<crate::host::aside::Refresh> {
     let started = std::time::Instant::now();
@@ -1520,7 +1620,7 @@ impl State {
     /// 128-slot bump slab, refilling from `HostHeap::dynamic` only on miss.
     #[inline]
     fn alloc_dynamic(&mut self, heap_ptr: usize, host: &crate::descriptor::host::HostHeap, n: u32) -> Option<u32> {
-        const SLAB_SIZE: u32 = 128;
+        let slab_size: u32 = if host.has_indirection() && n == 1 { 32 } else { 128 };
         let host_id = host.id();
         if let Some((hp, hid, next, rem)) = &mut self.dyn_slab
             && *hp == heap_ptr
@@ -1532,11 +1632,11 @@ impl State {
             *rem -= n;
             return Some(first);
         }
-        if n <= SLAB_SIZE
-            && let Some(base) = host.dynamic(SLAB_SIZE)
+        if n <= slab_size
+            && let Some(base) = host.dynamic(slab_size)
         {
-            self.dynamic.push((heap_ptr, host_id, base, SLAB_SIZE));
-            self.dyn_slab = Some((heap_ptr, host_id, base + n, SLAB_SIZE - n));
+            self.dynamic.push((heap_ptr, host_id, base, slab_size));
+            self.dyn_slab = Some((heap_ptr, host_id, base + n, slab_size - n));
             return Some(base);
         }
         let first = host.dynamic(n).or_else(|| {
@@ -1585,7 +1685,6 @@ impl State {
         self.host_heaps = [0; 2];
         self.host_heaps_set = false;
         self.fresh_tables.clear();
-        self.direct_cache.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = false;
@@ -2843,7 +2942,11 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let refreshed = std::time::Instant::now();
         stage.next("the heap pass: textures");
-        let _ = self.heap_textures(list, heap, host, None);
+        if async_heap_tex_on() {
+            wake_async_heap_tex(std::ptr::from_ref(heap) as usize, gpu);
+        } else {
+            let _ = self.heap_textures(list, heap, host, None);
+        }
         stage.end();
         #[cfg(feature = "diagnostics")]
         HEAP_SPLIT[2].fetch_add(refreshed.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -3355,6 +3458,12 @@ impl State {
         } else {
             return;
         };
+        if async_heap_tex_on() {
+            if let Some(gpu) = host.strides_gpu() {
+                wake_async_heap_tex(std::ptr::from_ref(heap) as usize, gpu);
+            }
+            return;
+        }
         EARLY_TEXTURE_PASSES[0].fetch_add(1, Ordering::Relaxed);
         PASS_BUDGET.set(Some((budget.0, budget.1, false)));
         let _ = self.heap_textures(list, heap, host, None);
@@ -3452,6 +3561,16 @@ impl State {
     /// `VICTORY_HEAP_TEXTURES=0` turns it off.
     fn heap_textures(
         &self,
+        list: &HostList,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        sync: Option<&mut BakeSync>,
+    ) -> bool {
+        let _guard = async_heap_tex_on().then(|| TEX_PASS_LOCK.lock().unwrap_or_else(|e| e.into_inner()));
+        Self::heap_textures_inner(list, heap, host, sync)
+    }
+
+    fn heap_textures_inner(
         list: &HostList,
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
@@ -4908,36 +5027,75 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
-        let cacheable = direct_cache_on() && u.kind == ResourceType::Srv;
+        let cacheable = direct_cache_on()
+            && (u.kind == ResourceType::Srv
+                || (victory_shader::emit::cbv_as_raw() && u.kind == ResourceType::Cbv));
+        let rid = list.reset_id();
         let mut cache_slot = 0usize;
         let mut cache_words = [0u32; 3];
         let mut cache_tested = 0usize;
         if cacheable {
-            let rid = list.reset_id();
-            if self.direct_cache_list != rid {
-                self.direct_cache_list = rid;
-                self.direct_cache.clear();
-            }
             if let Some(words) = crate::descriptor::record_at(handle) {
                 let epoch = list.epoch();
                 let tested = TESTED_DEPTH.get();
-                let idx = ((handle >> 5) as usize) & 255;
-                let entry = self.direct_cache.0[idx];
-                if entry.handle == handle
+                let idx = ((handle >> 5) as usize) & (DIRECT_CACHE_SIZE - 1);
+                let dc_gen = self.direct_cache.generation;
+                let entry = self.direct_cache.entries[idx];
+                if entry.generation == dc_gen
+                    && entry.rid == rid
+                    && entry.handle == handle
                     && entry.words == words
-                    && entry.epoch == epoch
-                    && entry.tested_depth == tested.0
+                    && (if entry.static_tex {
+                        entry.epoch == list.tex_mut_epoch()
+                    } else if entry.buf_srv {
+                        entry.epoch == list.buf_mut_epoch()
+                    } else {
+                        entry.epoch == epoch && entry.tested_depth == tested.0
+                    })
                     && host.quick_matches(index, words)
-                    && !host.texture_slot_queued(index)
+                    && (u.kind == ResourceType::Cbv || !host.texture_slot_queued(index))
                 {
-                    if entry.depth_hit {
+                    if !entry.static_tex && !entry.buf_srv && entry.depth_hit {
                         TESTED_DEPTH.set((tested.0, true));
+                    }
+                    if crate::lsd_xray::on() {
+                        DIRECT_PROF[0].fetch_add(1, Ordering::Relaxed);
                     }
                     return;
                 }
                 cache_slot = idx;
                 cache_words = words;
                 cache_tested = tested.0;
+            }
+        }
+        if victory_shader::emit::cbv_as_raw() && u.kind == ResourceType::Cbv {
+            if let Some((shadow, address, len, made_new)) = host.mirror_cbv_raw(index, handle) {
+                if crate::lsd_xray::on() {
+                    DIRECT_PROF[1].fetch_add(1, Ordering::Relaxed);
+                    if made_new {
+                        DIRECT_PROF[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                if !made_new && crate::shadow::dedup_loose_on() {
+                    host.ensure_shows(index, handle, &shadow.buffer);
+                }
+                shadow.refresh(list, address, len);
+                host.slot_tabled(index);
+                if cacheable && cache_words != [0u32; 3] {
+                    let dc_gen = self.direct_cache.generation;
+                    self.direct_cache.entries[cache_slot] = DirectCacheEntry {
+                        handle,
+                        words: cache_words,
+                        epoch: list.epoch(),
+                        rid,
+                        generation: dc_gen,
+                        tested_depth: cache_tested,
+                        depth_hit: false,
+                        static_tex: false,
+                        buf_srv: true,
+                    };
+                }
+                return;
             }
         }
         if let Some(view) = host.mirror(index, handle, true) {
@@ -4967,12 +5125,26 @@ impl State {
                 TESTED_DEPTH.set((d_before.0, d_before.1 || depth_hit));
                 let deferred = crate::residency::take_staging_deferred();
                 if !deferred && cache_words != [0u32; 3] {
-                    self.direct_cache.0[cache_slot] = DirectCacheEntry {
+                    let dc_gen = self.direct_cache.generation;
+                    let is_tex = crate::descriptor::host::is_texture_view(&view);
+                    let static_tex = is_tex && crate::descriptor::host::is_static_tex(&view);
+                    let buf_srv = !is_tex;
+                    self.direct_cache.entries[cache_slot] = DirectCacheEntry {
                         handle,
                         words: cache_words,
-                        epoch: list.epoch(),
+                        epoch: if static_tex {
+                            list.tex_mut_epoch()
+                        } else if buf_srv {
+                            list.buf_mut_epoch()
+                        } else {
+                            list.epoch()
+                        },
+                        rid,
+                        generation: dc_gen,
                         tested_depth: cache_tested,
                         depth_hit,
+                        static_tex,
+                        buf_srv,
                     };
                 }
             }
@@ -5001,24 +5173,71 @@ impl State {
         let mut tt_hit_fast = 0u64;
         let mut tt_hit_slow = 0u64;
         let mut tt_miss_listed = 0u64;
+        let mut tt_miss_post = 0u64;
         let mut tt_miss_cbv = 0u64;
         let mut tt_miss_other = 0u64;
         let mut tc_direct = 0u64;
         let mut tc_hit_fast = 0u64;
         let mut tc_hit_slow = 0u64;
         let mut tc_miss = 0u64;
+        let mut tc_bucket_a = 0u64; // has_cbv && inside host.count()
+        let mut tc_bucket_b = 0u64; // !has_cbv && past host.count()
+        let mut tc_bucket_c = 0u64; // has_cbv && past host.count()
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
+        let allow_direct_cbv = direct_cbv_on();
+        static CBV_BATCH_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let cbv_batch_only = *CBV_BATCH_ONLY
+            .get_or_init(|| std::env::var_os("VICTORY_LSD_CBV_BATCH_ONLY").is_some_and(|v| v == "1"));
+        let cbv_raw = victory_shader::emit::cbv_as_raw() && !cbv_batch_only;
+        let mut tail_min = u32::MAX;
+        let mut tail_max = 0u32;
         for group in &plan.groups {
             let slot = group.slot;
-            let needs_snapshot = group.has_cbv
-                || match self.roots_ref(compute).get(usize::from(slot)) {
-                    Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
-                        heap.host()
-                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
-                    }),
-                    _ => false,
-                };
+            let table_opt = match self.roots_ref(compute).get(usize::from(slot)) {
+                Some(&Root::Table(table)) => Some(table),
+                _ => None,
+            };
+            let past_tail = match table_opt {
+                Some(table) => self.heap_of(table).is_some_and(|heap| {
+                    heap.host()
+                        .is_some_and(|host| {
+                            let is_tail = group.needs_snapshot(heap, host.count(), table);
+                            if is_tail && xray_t && let Some(idx) = heap.index(table) {
+                                tail_min = tail_min.min(idx);
+                                tail_max = tail_max.max(idx);
+                            }
+                            is_tail
+                        })
+                }),
+                None => false,
+            };
+            let needs_snapshot = if past_tail {
+                true
+            } else if group.has_cbv {
+                if (cbv_raw || allow_direct_cbv) && group.indexed.is_empty() && let Some(table) = table_opt {
+                    let align = if cbv_raw { 4 } else { 256 };
+                    !group
+                        .entries
+                        .iter()
+                        .filter(|u| u.kind == ResourceType::Cbv)
+                        .all(|u| {
+                            let handle = table + u64::from(u.table_offset_dwords) * 4;
+                            matches!(
+                                crate::descriptor::view(handle),
+                                Some(View::Constant(addr, size))
+                                    if addr % align == 0
+                                        && size > 0
+                                        && crate::shadow::find(addr, u64::from(size))
+                                            .is_some_and(|s| s.gpu(addr) % align == 0)
+                            )
+                        })
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
             if needs_snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
             }
@@ -5158,7 +5377,13 @@ impl State {
                 continue;
             }
             tc_miss += 1;
-            let Some(first) = self.alloc_dynamic(std::ptr::from_ref(heap) as usize, host, n) else {
+            let heap_ptr = std::ptr::from_ref(heap) as usize;
+            let use_ind = host.has_indirection();
+            let Some(first) = (if use_ind {
+                host.alloc_virtual(n)
+            } else {
+                self.alloc_dynamic(heap_ptr, host, n)
+            }) else {
                 // No room: the draw must not run with the title's own
                 // offsets (slots never made for it); `bind` drops it.
                 made.push((slot, u32::MAX));
@@ -5168,6 +5393,14 @@ impl State {
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
+            if xray_t {
+                match (group.has_cbv, title_first.is_some()) {
+                    (true, true) => tc_bucket_a += 1,
+                    (false, false) => tc_bucket_b += 1,
+                    (true, false) => tc_bucket_c += 1,
+                    (false, true) => {}
+                }
+            }
             // They are such a table's, whatever they hold. (Of a big one,
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
@@ -5191,12 +5424,13 @@ impl State {
             let once = ready_once() && selected.is_empty() && !group.has_uav;
             let depth_before = TESTED_DEPTH.get();
             let mut cbv_done = 0u64;
+            let mut post_mask = u64::MAX;
             if use_batch {
                 let tb0 = xray_t.then(std::time::Instant::now);
                 let ready_check = once.then(|| (list.epoch(), reader.plan, depth_before.0, title_first));
-                let (mask, table_ready_depth) = host.make_listed_batch(
+                let (mask, pmask, table_ready_depth) = host.make_listed_batch(
                     list,
-                    std::ptr::from_ref(heap) as usize,
+                    heap_ptr,
                     recording,
                     first,
                     slot_key,
@@ -5204,8 +5438,10 @@ impl State {
                     &table_words[..n as usize],
                     &mut batch_listed[..n as usize],
                     ready_check,
+                    || self.alloc_dynamic(heap_ptr, host, 1),
                 );
                 cbv_done = mask;
+                post_mask = pmask;
                 if let Some(t) = tb0 {
                     tt_miss_listed += t.elapsed().as_nanos() as u64;
                 }
@@ -5219,18 +5455,63 @@ impl State {
                     made.push((slot, first * 32));
                     continue;
                 }
+                if post_mask == 0 {
+                    if once && let Some(known) = self.fresh_tables.get_mut(&key) {
+                        let ep = list.epoch();
+                        known.note_ready(ep, reader, false);
+                        crate::descriptor::host::note_table_ready(
+                            recording,
+                            slot_key,
+                            ep,
+                            reader.plan,
+                            depth_before.0,
+                            false,
+                            title_first,
+                        );
+                    }
+                    made.push((slot, first * 32));
+                    continue;
+                }
             }
             if once {
                 let _ = crate::residency::take_staging_deferred();
                 TESTED_DEPTH.set((depth_before.0, false));
             }
             let mut any_deferred = false;
+            // O(1) slot -> ResourceType map for `n <= 64` (avoids O(n * entries.len()) linear scan).
+            let mut slot_kinds: [Option<ResourceType>; 64] = [None; 64];
+            if use_batch {
+                for u in entries {
+                    let idx = (u.table_offset_dwords / 8) as usize;
+                    if idx < 64 {
+                        slot_kinds[idx] = Some(u.kind);
+                    }
+                }
+            }
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
-            for k in 0..n {
-                if (cbv_done & (1u64 << k)) != 0 {
-                    continue;
-                }
+            let bit_iter = use_batch;
+            let mut rem_mask = post_mask;
+            let mut k_seq = 0u32;
+            loop {
+                let k = if bit_iter {
+                    if rem_mask == 0 {
+                        break;
+                    }
+                    let bit = rem_mask.trailing_zeros();
+                    rem_mask &= rem_mask - 1;
+                    bit
+                } else {
+                    if k_seq >= n {
+                        break;
+                    }
+                    let bit = k_seq;
+                    k_seq += 1;
+                    if (cbv_done & (1u64 << bit)) != 0 {
+                        continue;
+                    }
+                    bit
+                };
                 let index = first + k;
                 let tk0 = xray_t.then(std::time::Instant::now);
                 // A view this frame has made before: its descriptor copied,
@@ -5238,28 +5519,97 @@ impl State {
                 let listed_hit = if use_batch {
                     batch_listed[k as usize]
                 } else if list_views {
-                    crate::descriptor::record_at(table + u64::from(k) * 32)
-                        .and_then(|w| host.make_listed(recording, w, index).map(|l| (w, l)))
+                    if use_ind {
+                        crate::descriptor::record_at(table + u64::from(k) * 32)
+                            .and_then(|w| host.make_listed_ind(list, recording, w, index).map(|l| (w, l)))
+                    } else {
+                        crate::descriptor::record_at(table + u64::from(k) * 32)
+                            .and_then(|w| host.make_listed(recording, w, index).map(|l| (w, l)))
+                    }
                 } else {
                     None
                 };
                 if let Some((words, mut listed)) = listed_hit {
-                    let kind = group
-                        .entry(k)
-                        .map(|u| u.kind)
-                        .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
-                    let was = (listed.ready_rec, listed.ready, listed.tabled_rec, listed.tabled);
+                    let kind = if use_batch {
+                        slot_kinds[k as usize]
+                    } else {
+                        group.entry(k).map(|u| u.kind)
+                    }
+                    .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
+                    let mut need_ready = false;
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
-                        if kind == ResourceType::Srv
+                        if matches!(kind, ResourceType::Srv | ResourceType::Cbv)
                             && listed.ready_rec == recording
-                            && listed.ready.0 == list.epoch()
-                            && listed.ready.1 == tested.0
+                            && (if listed.static_tex {
+                                listed.ready.0 == list.tex_mut_epoch()
+                            } else if !listed.texture {
+                                listed.ready.0 == list.buf_mut_epoch()
+                            } else {
+                                listed.ready.0 == list.epoch() && listed.ready.1 == tested.0
+                            })
                         {
-                            if listed.ready.2 {
+                            if !listed.static_tex && listed.texture && listed.ready.2 {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
+                        } else {
+                            need_ready = true;
+                        }
+                    }
+                    let need_tabled = if let Some(title) = title_first {
+                        listed.texture && host.texture_slot_queued(title + k)
+                    } else {
+                        false
+                    };
+                    if need_ready {
+                        if use_batch {
+                            let tested = TESTED_DEPTH.get();
+                            let kind = kind.unwrap();
+                            crate::descriptor::host::with_listed_staged(
+                                recording,
+                                slot_key,
+                                k as usize,
+                                words,
+                                |view, stored, buf_copy| {
+                                    let _ = crate::residency::take_staging_deferred();
+                                    TESTED_DEPTH.set((tested.0, false));
+                                    if let Some((shadow, address, len)) = buf_copy
+                                        && kind != ResourceType::Uav
+                                    {
+                                        shadow.refresh(list, *address, *len);
+                                    } else {
+                                        readable(list, kind, view);
+                                    }
+                                    let depth = TESTED_DEPTH.get().1;
+                                    TESTED_DEPTH.set((tested.0, tested.1 || depth));
+                                    let deferred = crate::residency::take_staging_deferred();
+                                    if deferred {
+                                        any_deferred = true;
+                                    }
+                                    if matches!(kind, ResourceType::Srv | ResourceType::Cbv) && !deferred {
+                                        stored.ready_rec = recording;
+                                        let ep = if stored.static_tex {
+                                            list.tex_mut_epoch()
+                                        } else if !stored.texture {
+                                            list.buf_mut_epoch()
+                                        } else {
+                                            list.epoch()
+                                        };
+                                        stored.ready = (ep, tested.0, depth);
+                                    }
+                                    if need_tabled && let Some(title) = title_first {
+                                        stored.tabled_rec = recording;
+                                        stored.tabled = Some((title + k, true));
+                                    }
+                                },
+                            );
+                            if need_tabled && let Some(title) = title_first {
+                                host.texture_slot_tabled(title + k, true);
+                                host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                            }
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
+                            let tested = TESTED_DEPTH.get();
+                            let kind = kind.unwrap();
                             let _ = crate::residency::take_staging_deferred();
                             TESTED_DEPTH.set((tested.0, false));
                             readable(list, kind, &view);
@@ -5269,31 +5619,32 @@ impl State {
                             if deferred {
                                 any_deferred = true;
                             }
-                            if kind == ResourceType::Srv && !deferred {
+                            if matches!(kind, ResourceType::Srv | ResourceType::Cbv) && !deferred {
                                 listed.ready_rec = recording;
-                                listed.ready = (list.epoch(), tested.0, depth);
+                                let ep = if listed.static_tex {
+                                    list.tex_mut_epoch()
+                                } else if !listed.texture {
+                                    list.buf_mut_epoch()
+                                } else {
+                                    list.epoch()
+                                };
+                                listed.ready = (ep, tested.0, depth);
                             }
+                            if need_tabled && let Some(title) = title_first {
+                                listed.tabled_rec = recording;
+                                listed.tabled = Some((title + k, true));
+                                host.texture_slot_tabled(title + k, true);
+                                host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                            }
+                            crate::descriptor::host::note_listed(recording, words, listed);
                         }
-                    }
-                    // (Told once per record and recording; with
-                    // `VICTORY_TABLED_REREAD=1` also of a slot the queue
-                    // holds again since: written after its first read.)
-                    if let Some(title) = title_first
-                        && listed.texture
-                        && (listed.tabled_rec != recording
-                            || listed.tabled != Some((title + k, kind.is_some()))
-                            || (crate::descriptor::host::tabled_reread()
-                                && kind.is_some()
-                                && host.texture_slot_queued(title + k)))
-                    {
+                    } else if need_tabled && let Some(title) = title_first {
                         listed.tabled_rec = recording;
                         listed.tabled = Some((title + k, kind.is_some()));
                         host.texture_slot_tabled(title + k, kind.is_some());
                         if kind.is_some() {
                             host.mirror_after(list, title + k, table + u64::from(k) * 32);
                         }
-                    }
-                    if was != (listed.ready_rec, listed.ready, listed.tabled_rec, listed.tabled) {
                         if use_batch {
                             crate::descriptor::host::note_listed_staged(recording, slot_key, k as usize, words, listed);
                         } else {
@@ -5301,26 +5652,59 @@ impl State {
                         }
                     }
                     if let Some(t) = tk0 {
-                        tt_miss_listed += t.elapsed().as_nanos() as u64;
+                        tt_miss_post += t.elapsed().as_nanos() as u64;
                     }
+                    continue;
+                }
+                if use_ind && use_batch {
+                    // `make_listed_batch` indirection path already wrote `indirection[index]`
+                    // (either a valid physical slot or `null_slot`) for every slot `0..n`.
                     continue;
                 }
                 let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
-                            host.make_null(index);
+                            if use_ind {
+                                host.set_indirection_null(index);
+                            } else {
+                                host.make_null(index);
+                            }
                             continue;
                         };
-                        let slot = (std::ptr::from_ref(heap) as usize, index);
+                        let phys = if use_ind {
+                            let Some(p) = self.alloc_dynamic(heap_ptr, host, 1) else {
+                                host.set_indirection_null(index);
+                                continue;
+                            };
+                            p
+                        } else {
+                            index
+                        };
+                        let slot = (heap_ptr, phys);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
-                        host.constant_at(index, &buffer, gpu, size);
+                        host.constant_at(phys, &buffer, gpu, size);
+                        if use_ind {
+                            host.set_indirection(index, phys);
+                        }
                         if let Some(t) = tk0 {
                             tt_miss_cbv += t.elapsed().as_nanos() as u64;
                         }
                     }
                     Some(view) => {
-                        host.make_at(index, &view);
+                        let phys = if use_ind {
+                            let Some(p) = self.alloc_dynamic(heap_ptr, host, 1) else {
+                                host.set_indirection_null(index);
+                                continue;
+                            };
+                            p
+                        } else {
+                            index
+                        };
+                        host.make_at(phys, &view);
+                        if use_ind {
+                            host.set_indirection(index, phys);
+                        }
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
@@ -5345,7 +5729,11 @@ impl State {
                         }
                     }
                     None => {
-                        host.make_null(index);
+                        if use_ind {
+                            host.set_indirection_null(index);
+                        } else {
+                            host.make_null(index);
+                        }
                         if used.is_some() {
                             once!(slot, "a table entry without a view");
                         }
@@ -5380,8 +5768,14 @@ impl State {
             made.push((slot, first * 32));
         }
         if xray_t {
-            static TB: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+            static TB: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+            static TB_TAIL_MIN: AtomicU64 = AtomicU64::new(u64::MAX);
+            static TB_TAIL_MAX: AtomicU64 = AtomicU64::new(0);
             static TB_LAST: AtomicU64 = AtomicU64::new(0);
+            if tail_min != u32::MAX {
+                TB_TAIL_MIN.fetch_min(u64::from(tail_min), Ordering::Relaxed);
+                TB_TAIL_MAX.fetch_max(u64::from(tail_max), Ordering::Relaxed);
+            }
             TB[0].fetch_add(tt_direct, Ordering::Relaxed);
             TB[1].fetch_add(tt_hit_fast, Ordering::Relaxed);
             TB[2].fetch_add(tt_hit_slow, Ordering::Relaxed);
@@ -5392,20 +5786,30 @@ impl State {
             TB[7].fetch_add(tc_hit_fast, Ordering::Relaxed);
             TB[8].fetch_add(tc_hit_slow, Ordering::Relaxed);
             TB[9].fetch_add(tc_miss, Ordering::Relaxed);
+            TB[10].fetch_add(tt_miss_post, Ordering::Relaxed);
+            TB[11].fetch_add(tc_bucket_a, Ordering::Relaxed);
+            TB[12].fetch_add(tc_bucket_b, Ordering::Relaxed);
+            TB[13].fetch_add(tc_bucket_c, Ordering::Relaxed);
             let now = crate::host::now_ms();
             let last = TB_LAST.load(Ordering::Relaxed);
             if now >= last + 15_000 && TB_LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-                let v: [u64; 10] = std::array::from_fn(|i| TB[i].swap(0, Ordering::Relaxed));
+                let v: [u64; 14] = std::array::from_fn(|i| TB[i].swap(0, Ordering::Relaxed));
+                let tmin = TB_TAIL_MIN.swap(u64::MAX, Ordering::Relaxed);
+                let tmax = TB_TAIL_MAX.swap(0, Ordering::Relaxed);
+                let dp: [u64; 3] = std::array::from_fn(|i| DIRECT_PROF[i].swap(0, Ordering::Relaxed));
                 tracing::info!(
                     target: "victory_gpu::host",
-                    "[LSD-TABLES-15S] direct={:.1}ms({}) hit_fast={:.1}ms({}) hit_slow={:.1}ms({}) | miss({}) listed={:.1}ms cbv={:.1}ms other={:.1}ms",
-                    v[0] as f64 / 1e6, v[6],
+                    "[LSD-TABLES-15S] direct={:.1}ms({})[hit={} cbv={} mk={}] hit_fast={:.1}ms({}) hit_slow={:.1}ms({}) | miss({}) batch={:.1}ms post={:.1}ms cbv={:.1}ms other={:.1}ms | cbv_in={} tail_nocbv={} cbv_tail={} tail_idx={}..{}",
+                    v[0] as f64 / 1e6, v[6], dp[0], dp[1], dp[2],
                     v[1] as f64 / 1e6, v[7],
                     v[2] as f64 / 1e6, v[8],
                     v[9],
                     v[3] as f64 / 1e6,
+                    v[10] as f64 / 1e6,
                     v[4] as f64 / 1e6,
                     v[5] as f64 / 1e6,
+                    v[11], v[12], v[13],
+                    if tmin == u64::MAX { 0 } else { tmin }, tmax,
                 );
             }
         }
@@ -5921,6 +6325,11 @@ impl State {
         // Victory-LSD (`VICTORY_LSD_NO_INDIRECT_CLAMP=1|2`):
         // - `1`: bypass indirect argument clamping compute pass for all kinds (use title's buffer directly)
         // - `2`: bypass clamping for DRAW/INDEXED/DISPATCH only (still clamp MESH)
+        // WARNING — DO NOT ENABLE (A/B tested 2026-12-04, champ-noclamp2):
+        // Even `=2` (keeping MESH clamped) causes unclamped DRAW/INDEXED/DISPATCH
+        // indirect arguments to wedge the GPU (1511 ms/f card waits, 256 lists in
+        // flight, game hangs and exits/faults ~30s after entering the world).
+        // Keep OFF (0) permanently.
         static NO_CLAMP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         let no_clamp = *NO_CLAMP.get_or_init(|| {
             std::env::var("VICTORY_LSD_NO_INDIRECT_CLAMP")
@@ -5930,6 +6339,7 @@ impl State {
         });
         let skip_clamp = no_clamp == 1 || (no_clamp == 2 && kind != MESH);
         let offset = args.offset(arguments);
+        let mut ei_kind: u8 = 0; // 1=batch_hit, 2=batch_open, 3=bound
         let (bounded, at, step, clamped) = if skip_clamp {
             args.refresh(list, arguments, len);
             list.keep(&args.buffer);
@@ -5941,14 +6351,34 @@ impl State {
         } else {
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
-            args.refresh(list, arguments, len);
+            let key = (list.reset_id(), list.epoch());
+            if self.ind_ref_key != key {
+                self.ind_ref_key = key;
+                self.ind_ref_pages = [(0, 0); 8];
+                self.ind_ref_next = 0;
+            }
+            let shadow_start = arguments.saturating_sub(offset);
+            let shadow_end = arguments.saturating_add(args.left(arguments));
+            let page_lo = (arguments & !0xFFF).max(shadow_start);
+            let page_hi = (arguments.saturating_add(len).saturating_add(0xFFF) & !0xFFF).min(shadow_end);
+            let single_page = page_hi.saturating_sub(page_lo) <= 0x1000;
+            let entry = (args.id(), page_lo);
+            if !single_page || !self.ind_ref_pages.contains(&entry) {
+                args.refresh(list, page_lo, page_hi.saturating_sub(page_lo).max(len));
+                if single_page {
+                    self.ind_ref_pages[self.ind_ref_next] = entry;
+                    self.ind_ref_next = (self.ind_ref_next + 1) & 7;
+                }
+            }
             self.batched(list, &args, arguments, kind)
         } else {
             None
         };
-        if batch.is_some() {
+        if let Some(hit) = batch {
             self.window = None;
-        }
+            ei_kind = if hit.3 { 2 } else { 1 };
+            hit
+        } else {
         // A window of records clamped in one pass (`windows`): for single
         // records without a count buffer, drawn by shaders that store to no
         // buffer. Anything else ends the window: it uses the scratch buffer
@@ -5974,9 +6404,10 @@ impl State {
             .map(|w| (w.scratch.clone(), offset - w.base, w.step, false));
         // The scratch buffer, the record's offset there, the step to the
         // next record there, and whether a clamp pass was recorded for it.
-        match batch.or(hit) {
+        match hit {
             Some(hit) => hit,
             None => {
+                ei_kind = 3;
                 // A record a short step after the last window's last one
                 // (the same step as that window's, if it had one): the
                 // title walks the buffer, so the ones that step apart
@@ -6035,6 +6466,7 @@ impl State {
                 });
                 (bounded, 0, step, true)
             }
+        }
         }
         };
         let t_ei2 = xray_ei.then(std::time::Instant::now);
@@ -6098,11 +6530,12 @@ impl State {
             };
             let t_p1 = xray_ei.then(std::time::Instant::now);
             if let (Some(e0), Some(e1), Some(e2), Some(p0), Some(p1)) = (t_ei0, t_ei1, t_ei2, t_p0, t_p1) {
-                static EI: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+                static EI: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
                 static EI_LAST: AtomicU64 = AtomicU64::new(0);
+                let clamp_ns = (e2 - e1).as_nanos() as u64;
                 EI[0].fetch_add(1, Ordering::Relaxed);
                 EI[1].fetch_add((e1 - e0).as_nanos() as u64, Ordering::Relaxed);
-                EI[2].fetch_add((e2 - e1).as_nanos() as u64, Ordering::Relaxed);
+                EI[2].fetch_add(clamp_ns, Ordering::Relaxed);
                 EI[3].fetch_add((p1 - p0).as_nanos() as u64, Ordering::Relaxed);
                 if clamped {
                     EI[4].fetch_add(1, Ordering::Relaxed);
@@ -6110,16 +6543,25 @@ impl State {
                 if !ran {
                     EI[5].fetch_add(1, Ordering::Relaxed);
                 }
+                match ei_kind {
+                    1 => { EI[6].fetch_add(1, Ordering::Relaxed); EI[7].fetch_add(clamp_ns, Ordering::Relaxed); }
+                    2 => { EI[8].fetch_add(1, Ordering::Relaxed); EI[9].fetch_add(clamp_ns, Ordering::Relaxed); }
+                    3 => { EI[10].fetch_add(1, Ordering::Relaxed); EI[11].fetch_add(clamp_ns, Ordering::Relaxed); }
+                    _ => {}
+                }
                 let now = crate::host::now_ms();
                 let last = EI_LAST.load(Ordering::Relaxed);
                 if now >= last + 15_000 && EI_LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-                    let v: [u64; 6] = std::array::from_fn(|i| EI[i].swap(0, Ordering::Relaxed));
+                    let v: [u64; 12] = std::array::from_fn(|i| EI[i].swap(0, Ordering::Relaxed));
                     tracing::info!(
                         target: "victory_gpu::host",
-                        "[LSD-EXECIND-15S] calls={} clamped={} fail={} | find={:.1}ms clamp={:.1}ms prepare_bind={:.1}ms",
+                        "[LSD-EXECIND-15S] calls={} clamped={} fail={} | find={:.1}ms clamp={:.1}ms(bhit={:.1}ms/{} bopen={:.1}ms/{} bound={:.1}ms/{}) prepare_bind={:.1}ms",
                         v[0], v[4], v[5],
                         v[1] as f64 / 1e6,
                         v[2] as f64 / 1e6,
+                        v[7] as f64 / 1e6, v[6],
+                        v[9] as f64 / 1e6, v[8],
+                        v[11] as f64 / 1e6, v[10],
                         v[3] as f64 / 1e6,
                     );
                 }

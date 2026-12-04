@@ -1291,9 +1291,16 @@ fn evaluate(host: &crate::host::HostList, up: &Upscale, id: u64) -> bool {
         }
         textures[i] = Some((texture, legal));
     }
-    let recorded = match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
-        Ok(recorded) => recorded,
-        Err(why) => return fail(&why),
+    let recorded = {
+        let _xray = crate::host::gpu_xray::scope(
+            &host.list,
+            crate::host::gpu_xray::Kind::Dlss,
+            || format!("DLSS_{}x{}", camera.output[0], camera.output[1]),
+        );
+        match record(host.list.as_raw(), &textures, &camera, up.pre_exposure, id) {
+            Ok(recorded) => recorded,
+            Err(why) => return fail(&why),
+        }
     };
     crate::external::output_written(up.resources[OUTPUT].0);
     EVALUATED.fetch_add(1, Relaxed);

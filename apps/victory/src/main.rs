@@ -261,55 +261,57 @@ enum Command {
         #[arg(long)]
         warm: Option<PathBuf>,
     },
-    /// Translate every shader found (as `translate` finds them) into the
-    /// shader cache, so that no run has to: a few minutes, once per change
-    /// of the translator.
+    /// Alias for `warm` (shader translation step only, kept for compatibility).
     Shaders {
         paths: Vec<PathBuf>,
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
     },
-    /// Make the host pipelines of every pipeline the title ever created
-    /// (runs with `VICTORY_PIPELINE_BOOK=1` write them down), so that the
-    /// driver's cache on disk has them before a run needs one: once per change
-    /// of the translator or the driver. Goes on where it was stopped.
+    /// Warm the unified shader cache and host pipeline library
+    /// (`host-pipelines.bin`) so the game starts without compiling shaders or
+    /// pipelines during play. Automatically inherits shader settings from the
+    /// most recent game run (`last-run-profile.txt`).
     #[cfg(windows)]
     Warm {
-        /// Processes at once (default: two thirds of the logical cores).
+        /// Optional title folder(s) to translate shaders from before building
+        /// pipelines (skipped with `--used`).
+        paths: Vec<PathBuf>,
+        /// Only warm pipelines earlier runs drew/dispatched with
+        /// (`early-pipelines.txt` + `slow-pipelines.txt`).
+        #[arg(long)]
+        used: bool,
+        /// Enable the extra wide-load shader optimization pass
+        /// (`VICTORY_SHADER_OPT=127`, bit 64 `WIDE`).
+        #[arg(long = "wide-opt", visible_alias = "wide")]
+        wide_opt: bool,
+        /// Processes / threads at once (default: two thirds of logical cores).
         #[arg(long)]
         jobs: Option<usize>,
         /// At most this many pipelines.
         #[arg(long)]
         limit: Option<usize>,
-        /// Those made before too.
+        /// Rebuild pipelines even if already recorded in `warm-done.txt`.
         #[arg(long)]
         again: bool,
-        /// Only the pipelines earlier runs drew with.
-        #[arg(long)]
-        used: bool,
-        /// Also store the early/slow pipelines into host-pipelines.bin.
-        #[arg(long)]
-        library: bool,
-        /// (What the processes it starts are given.)
+        /// (Internal worker flag.)
         #[arg(long, hide = true)]
         these: Option<String>,
     },
-    /// Preload: `shaders` and then `warm` over the title's folder, and the
-    /// pipelines a run makes while it loads stored in the pipeline library
-    /// the runs start with; what they say is shown as they go (the F1 menu's "PRELOAD SHADERS" has the
-    /// launcher do this before the title starts). A while, maybe long on
-    /// slower hardware; an update of the translator or the driver needs it
-    /// again. Stopped, it goes on where it was the next time.
+    /// Alias for `warm` (kept for scripts and the F1 menu's "PRELOAD SHADERS").
     #[cfg(windows)]
     Preload {
         /// The title's folder (default: the configured game folder).
         paths: Vec<PathBuf>,
-        /// Threads and processes for each of its steps, to leave the rest of
-        /// the PC free (default: `VICTORY_PRELOAD_JOBS`, else each step's
-        /// own: every core to translate, two thirds of them to make).
+        /// Threads and processes for each step (default: `VICTORY_PRELOAD_JOBS`).
         #[arg(long)]
         jobs: Option<usize>,
+        /// Only warm pipelines earlier runs drew/dispatched with.
+        #[arg(long)]
+        used: bool,
+        /// Enable the extra wide-load shader optimization pass (`VICTORY_SHADER_OPT=127`).
+        #[arg(long = "wide-opt", visible_alias = "wide")]
+        wide_opt: bool,
     },
     /// Play: the title with this fork's settings, as a start with no
     /// command at all does (a double click on the program beside the
@@ -483,16 +485,30 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, library, these } => {
-            warm::run(jobs, limit, again, used, these)?;
-            if library {
-                warm::into_library(jobs)?;
-            }
-            Ok(())
-        }
+        Command::Warm {
+            paths,
+            used,
+            wide_opt,
+            jobs,
+            limit,
+            again,
+            these,
+        } => warm::run(warm::WarmOptions {
+            paths,
+            used,
+            wide_opt,
+            jobs,
+            limit,
+            again,
+            these,
+        }),
         #[cfg(windows)]
-        Command::Preload { paths, jobs } => {
-            // The launcher and the F1 menu's restart pass it as a switch.
+        Command::Preload {
+            paths,
+            jobs,
+            used,
+            wide_opt,
+        } => {
             let jobs = jobs
                 .or_else(|| std::env::var("VICTORY_PRELOAD_JOBS").ok()?.trim().parse().ok())
                 .filter(|&n| n > 0);
@@ -500,9 +516,15 @@ fn main() -> Result<()> {
                 println!("Preloading on {n} threads at a time (VICTORY_PRELOAD_JOBS / --jobs).");
             }
             play::explain_preload();
-            translate::precompile(paths, jobs)?;
-            warm::run(jobs, None, false, false, None)?;
-            warm::into_library(jobs)
+            warm::run(warm::WarmOptions {
+                paths,
+                used,
+                wide_opt,
+                jobs,
+                limit: None,
+                again: false,
+                these: None,
+            })
         }
         #[cfg(windows)]
         Command::Play(_) => unreachable!("handled above"),

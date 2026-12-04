@@ -52,9 +52,14 @@ pub(crate) struct Pending {
 }
 
 fn named(shaders: &[Arc<Shader>], name: &[u8]) -> bool {
-    shaders
-        .iter()
-        .any(|s| s.stage == "compute" && s.container.windows(name.len()).any(|w| w == name))
+    shaders.iter().any(|s| {
+        s.stage == "compute"
+            && s.container
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .windows(name.len())
+                .any(|w| w == name)
+    })
 }
 
 /// Compute shader classes that only feed or walk ray-tracing structures and
@@ -152,7 +157,8 @@ fn dead_rt_left_out(shaders: &[Arc<Shader>], policy: DeadRtPolicy) -> Option<&'s
         if shader.stage != "compute" {
             continue;
         }
-        match dead_rt_kind(&shader.container) {
+        let kind = dead_rt_kind(&shader.container.lock().unwrap_or_else(|e| e.into_inner()));
+        match kind {
             Some(DeadRtKind::Skin) if policy.skip_dead => {
                 return Some("ray-tracing skinning pass without BVH, left out");
             }
@@ -1033,6 +1039,7 @@ mod tests {
                 hash: "1122334455667788".to_owned(),
                 container: name.to_vec(),
                 ambient: None,
+                probe: None,
                 translated: OnceLock::from(None),
             })
         };

@@ -86,9 +86,11 @@ impl Config {
             _ => file.test_titles,
         };
         let cache_dir = env_path("VICTORY_CACHE_DIR")
+            .or_else(|| env_path("VICTORY_CACHE"))
             .or(file.cache_dir)
             .map_or_else(|| default_dir("cache"), Ok)?;
         let data_dir = env_path("VICTORY_DATA_DIR")
+            .or_else(|| env_path("VICTORY_DATA"))
             .or(file.data_dir)
             .map_or_else(|| default_dir("data"), Ok)?;
         if is_within(&data_dir, &cache_dir)? {

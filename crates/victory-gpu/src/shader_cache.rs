@@ -39,16 +39,16 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
-/// What identifies a translation beside its container: the translator
-/// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
-/// what it was told of the host. Not our executable: a rebuild of anything
-/// else used to translate every shader again.
-fn build() -> [u8; 32] {
-    // The view heap's null slot differs by host GPU: a translation cached
-    // without the clamp must not be served (`host_settings` below).
+/// Returns the active canonical [`ShaderProfile`] after probing host view limits.
+pub fn current_profile() -> victory_shader::emit::ShaderProfile {
     crate::descriptor::host::probe_view_limit();
-    static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
-    let fixed = FIXED.get_or_init(|| {
+    victory_shader::emit::ShaderProfile::current()
+}
+
+/// Logs one-time notices for non-default shader translator settings.
+fn log_once() {
+    static LOGGED: OnceLock<()> = OnceLock::new();
+    LOGGED.get_or_init(|| {
         let limit = victory_shader::emit::loop_limit();
         if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::warn!(
@@ -56,79 +56,45 @@ fn build() -> [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
-        bytes.extend_from_slice(&limit.to_le_bytes());
-        // Which group barriers wait is part of the translation too.
-        bytes.push(victory_shader::emit::group_sync());
-        // So are the switches that pick the form of a wave64 program:
-        // without them here a run with `VICTORY_WAVE_WIDE=0` was
-        // served the translations an earlier run of the same
-        // executable had cached with the switch unset.
-        for name in [
-            "VICTORY_WAVE_WIDE",
-            "VICTORY_WAVE_DEEP_SKIPS",
-            "VICTORY_WAVE_OWN_BITS",
-            "VICTORY_WAVE_LOCAL",
-            "VICTORY_F16_NEAREST",
-            "VICTORY_FILTER_3D",
-            "VICTORY_HELPER_OWN",
-            "VICTORY_FIRSTLANE_OWN",
-            "VICTORY_FIRST_HALF",
-            "VICTORY_STRICT_JOINS",
-            "VICTORY_MESH_OUTPUT_STRICT",
-            "VICTORY_BVH_FENCES",
-            "VICTORY_BVH_BOUNDS",
-            "VICTORY_THREAD_TICKET",
-            "VICTORY_LDS_LOOP_ATOMICS",
-            "VICTORY_LDS_BOUNDS",
-        ] {
-            bytes.extend_from_slice(name.as_bytes());
-            bytes.push(b'=');
-            if let Some(value) = std::env::var_os(name) {
-                bytes.extend_from_slice(value.as_encoded_bytes());
-            }
-            bytes.push(0);
-        }
-        // So is whether pixel programs keep the console's early depth test
-        // (`VICTORY_EARLY_DEPTH=1`): only while it is on, so that the
-        // translations cached without it are still served without it.
         if victory_shader::emit::early_depth() {
             tracing::info!(
                 "VICTORY_EARLY_DEPTH=1: pixel programs whose console code tests depth before them get the host's early depth-stencil test"
             );
-            bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
-            bytes.push(0);
         }
-        // And which clean-up passes ran over the translated code.
-        bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
-        // Ray-tracing node tests answering no hit (`VICTORY_BVH_NO_HIT=1`,
-        // opt-in; off by default and never active with `VICTORY_BVH_BUILDER=1`).
-        // Keyed only when active so default full-traversal caches stay valid.
-        if victory_shader::emit::bvh_no_hit() {
-            bytes.extend_from_slice(b"VICTORY_BVH_NO_HIT=1\0");
+        if victory_shader::emit::cbv_as_raw() {
+            tracing::info!(
+                "VICTORY_LSD_CBV_AS_RAW=1: heap/table CBV loads lowered to Raw SRV (4-byte aligned, no 256-byte CBV snapshotting)"
+            );
         }
-        // Sampled-slot marking (`VICTORY_SAMPLED_MARKS=1`) emits InterlockedOr
-        // writes to `SLOT_SAMPLED` in DXIL. Key it separately so toggled runs
-        // never load marked shaders without binding `SLOT_SAMPLED` (TDR).
-        if victory_shader::emit::sampled_marks_on() {
-            bytes.extend_from_slice(b"VICTORY_SAMPLED_MARKS=1\0");
+        if victory_shader::emit::indirection_on() {
+            tracing::info!(
+                "VICTORY_LSD_INDIRECTION=1: GPU descriptor indirection table active (slot VIEW_LIMIT-1)"
+            );
         }
-        if victory_shader::emit::dyn_mesh_on() {
-            bytes.extend_from_slice(b"VICTORY_LSD_DYN_MESH=1\0");
-        }
-        bytes
     });
+}
+
+/// What identifies a translation beside its container: the canonical
+/// [`ShaderProfile`] (translator source hash + normalized settings + host
+/// facts) and the on-disk encoding magic (`MAGIC`).
+fn build() -> [u8; 32] {
+    log_once();
+    let profile = current_profile();
     let mut hash = blake3::Hasher::new();
-    hash.update(fixed);
-    for value in victory_shader::emit::host_settings() {
-        hash.update(&value.to_le_bytes());
-    }
+    hash.update(MAGIC);
+    hash.update(&profile.fingerprint_bytes(false));
     *hash.finalize().as_bytes()
 }
 
-/// What tells one set of translations from another ([`build`]).
-pub(crate) fn translation() -> [u8; 32] {
-    build()
+/// Full 32-byte fingerprint of all translator settings (including mesh
+/// settings), used for pipeline/warm profile identification.
+pub fn translation() -> [u8; 32] {
+    log_once();
+    let profile = current_profile();
+    let mut hash = blake3::Hasher::new();
+    hash.update(MAGIC);
+    hash.update(&profile.fingerprint_bytes(true));
+    *hash.finalize().as_bytes()
 }
 
 /// Puts the translation of `container` into the cache before any title asks
@@ -146,15 +112,27 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    host_shader_with_path(container).map(|(s, _)| s)
+}
+
+/// Same as [`host_shader`], also returning the on-disk cache path when cached
+/// (used by `VICTORY_LSD_DXIL_TRIM=1` to drop DXIL bytes from RAM and reload
+/// on demand if a later PSO reuses the shader).
+pub(crate) fn host_shader_with_path(container: &[u8]) -> Result<(HostShader, Option<PathBuf>), String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
-    let shader = match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
-        None => translate(container),
-    }?;
+    let (shader, path) = match CACHE.get() {
+        Some(cache) => cached(cache, &build(), container, translate)?,
+        None => (translate(container)?, None),
+    };
     // Its static samplers into the list every process makes them from.
     #[cfg(windows)]
     crate::pipeline::samplers::know(&shader.static_samplers);
-    Ok(shader)
+    Ok((shader, path))
+}
+
+/// Reloads only the DXIL bytecode from a previously cached shader entry on disk.
+pub(crate) fn reload_dxil(path: &std::path::Path) -> Option<Vec<u8>> {
+    std::fs::read(path).ok().and_then(|b| decode(&b)).map(|s| s.dxil)
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -184,8 +162,18 @@ fn cached(
     build: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
-) -> Result<HostShader, String> {
-    let input = [&build[..], container].concat();
+) -> Result<(HostShader, Option<PathBuf>), String> {
+    // Key `VICTORY_LSD_DYN_MESH=1` only on mesh shaders so non-mesh VS/PS/CS
+    // shaders keep 100% cache hits and avoid mass re-translation / paging.
+    let mut effective_build = *build;
+    let is_mesh = victory_shader::emit::dyn_mesh_on() && victory_shader::emit::container_is_mesh(container);
+    if is_mesh {
+        let mut h = blake3::Hasher::new();
+        h.update(&effective_build);
+        h.update(b"VICTORY_LSD_DYN_MESH=1\0");
+        effective_build = *h.finalize().as_bytes();
+    }
+    let input = [&effective_build[..], container].concat();
     let converter = Translate {
         translate,
         ran: AtomicBool::new(false),
@@ -195,20 +183,27 @@ fn cached(
             .get_or_convert(&converter, &input)
             .map_err(|e| format!("{e:#}"))?;
         if let Some(shader) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
-            let (counter, what) = if converter.ran.load(Ordering::Relaxed) {
+            let ran = converter.ran.load(Ordering::Relaxed);
+            let (counter, what) = if ran {
                 (&MISSES, "translated and cached")
             } else {
                 (&HITS, "from the cache")
             };
             counter.fetch_add(1, Ordering::Relaxed);
+            if is_mesh && ran {
+                let (matched, total) = victory_shader::emit::dyn_mesh_stats();
+                if total <= 10 || total % 16 == 0 {
+                    tracing::warn!("[DYN-MESH] matched {matched} / {total}");
+                }
+            }
             tracing::debug!(path = %path.display(), "shader {what}");
-            return Ok(shader);
+            return Ok((shader, Some(path)));
         }
         tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
         let _ = std::fs::remove_file(&path);
     }
     MISSES.fetch_add(1, Ordering::Relaxed);
-    (converter.translate)(container)
+    (converter.translate)(container).map(|s| (s, None))
 }
 
 const MAGIC: &[u8; 4] = b"VSH1";
@@ -428,21 +423,21 @@ mod tests {
             runs.fetch_add(1, Ordering::Relaxed);
             Ok(shader())
         };
-        assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
-        assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
+        assert_eq!(cached(&cache, &build, container, translate).map(|(s, _)| s), Ok(shader()));
+        assert_eq!(cached(&cache, &build, container, translate).map(|(s, _)| s), Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 1, "the second came from disk");
 
         // Another build translates again.
-        assert_eq!(cached(&cache, &[8; 32], container, translate), Ok(shader()));
+        assert_eq!(cached(&cache, &[8; 32], container, translate).map(|(s, _)| s), Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 2);
 
         // A damaged entry is a miss, translated and stored again.
         for e in walk(dir.path()) {
             std::fs::write(e, b"VSH1 broken").unwrap();
         }
-        assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
+        assert_eq!(cached(&cache, &build, container, translate).map(|(s, _)| s), Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 3);
-        assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
+        assert_eq!(cached(&cache, &build, container, translate).map(|(s, _)| s), Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 3);
 
         // Failures are not stored.

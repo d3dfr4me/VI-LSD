@@ -37,10 +37,12 @@ const PIPELINES: &str = "known-pipelines.bin";
 const STAGES: [&str; 8] =
     ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
 
-/// `VICTORY_PIPELINE_BOOK=1`: the pipelines the title creates are kept.
+/// `VICTORY_PIPELINE_BOOK`: the pipelines the title creates are recorded on
+/// disk for `victory warm`. On by default; set `VICTORY_PIPELINE_BOOK=0` to
+/// disable.
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_BOOK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_BOOK").is_none_or(|v| v != "0"))
 }
 
 struct Book {
@@ -103,16 +105,19 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
     let mut entry = id.to_vec();
     entry.push(shaders.len() as u8);
     for s in shaders {
-        let hash = *blake3::hash(&s.container).as_bytes();
+        let hash = s.full_hash;
         let stage = STAGES.iter().position(|&x| x == s.stage).unwrap_or(0) as u8;
         entry.push(stage);
         entry.extend(hash);
         if book.shaders.insert(hash) {
-            let new = &mut book.new[0];
-            new.push(stage);
-            new.extend(hash);
-            new.extend((s.container.len() as u32).to_le_bytes());
-            new.extend(&s.container);
+            let bytes = s.container.lock().unwrap_or_else(|e| e.into_inner());
+            if !bytes.is_empty() {
+                let new = &mut book.new[0];
+                new.push(stage);
+                new.extend(hash);
+                new.extend((bytes.len() as u32).to_le_bytes());
+                new.extend(&*bytes);
+            }
         }
     }
     entry.push(u8::from(graphics.is_some()));
@@ -125,7 +130,7 @@ pub(super) fn note(key: &str, shaders: &[Arc<Shader>], graphics: Option<&Graphic
 }
 
 /// Writes what was noted.
-fn flush() {
+pub(super) fn flush() {
     let Some(Some(book)) = BOOK.get() else { return };
     let (dir, new, added) = {
         let mut book = book.lock().unwrap_or_else(|e| e.into_inner());
@@ -200,15 +205,43 @@ pub fn keys(dir: &Path) -> Vec<String> {
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
-/// translator with its settings, and the driver.
+/// host device/driver, the translator with its normalized settings, and the
+/// static-sampler ordering. Opens `host()` FIRST so `host_max_wave` and
+/// `host_rdna` are initialized before computing the translator fingerprint.
 pub fn fingerprint() -> String {
+    let host = crate::host::host();
     let mut h = blake3::Hasher::new();
     h.update(&crate::shader_cache::translation());
-    if let Some(host) = crate::host::host() {
+    if let Some(host) = host {
         h.update(&host.driver().to_le_bytes());
     }
     h.update(&super::samplers::order());
     h.finalize().to_hex()[..16].to_owned()
+}
+
+/// Translates (or loads from shader cache) all shaders in `known-shaders.bin`
+/// so every static sampler is discovered and written to `static-samplers.txt`
+/// before `warm` computes its fingerprint or spawns worker processes.
+pub fn prime_samplers(dir: &Path) -> usize {
+    let _ = crate::host::host();
+    let mut places = Vec::new();
+    walk_shaders(dir, |_stage, _hash, at, len| {
+        places.push((at, len));
+    });
+    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for (at, len) in places {
+        let mut bytes = vec![0u8; len as usize];
+        if file.seek(SeekFrom::Start(at)).is_ok()
+            && file.read_exact(&mut bytes).is_ok()
+            && crate::shader_cache::host_shader(&bytes).is_ok()
+        {
+            count += 1;
+        }
+    }
+    count
 }
 
 /// The translations of earlier runs are in `dir` (the pipeline library is

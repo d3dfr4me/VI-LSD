@@ -2,7 +2,7 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
-use super::bitcode::{Attr, Md, Module, Ty, V};
+use super::bitcode::{Attr, Bin, Cast, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -502,7 +502,47 @@ impl Shader {
         // (the raw twins of buffer views lie past it: such an index comes bounded)
         let limit = if bounded { 0 } else { VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed) };
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
-        let index = if !sampler && limit != 0 {
+        let index = if !sampler && limit > 1 && super::indirection_on() {
+            // Victory-LSD GPU Indirection Table (`VICTORY_LSD_INDIRECTION=1`):
+            // clamp virtual slot index to `SLOT_STRIDES_COUNT - 1` (2,097,151), load the
+            // 32-bit physical `host_idx` from the `ByteAddressBuffer` at fixed slot `limit - 1`
+            // (`999_998` on NVIDIA), then clamp `host_idx` to `limit` (`999_999` = null).
+            let i32t = self.t.i32;
+            let max_virt = self.m.i32(SLOT_STRIDES_COUNT - 1);
+            let virt = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, max_virt]);
+            self.m.tag(virt, super::bitcode::Tag::Clamp);
+            let tbl_slot = self.m.i32(limit - 1);
+            let f_false = self.m.bool(false);
+            let tbl_raw = self.op(
+                block,
+                "createHandleFromHeap",
+                Attr::ReadNone,
+                self.t.handle,
+                218,
+                &[tbl_slot, f_false, f_false],
+            );
+            let tbl = self.annotate(block, tbl_raw, 11, 0);
+            let two = self.m.i32(2);
+            let byte_off = self.m.bin(block, Bin::Shl, virt, two);
+            let undef = self.m.undef(i32t);
+            let mask = self.m.i8(1);
+            let align = self.m.i32(4);
+            let r = self.op(
+                block,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.t.res_ret,
+                139,
+                &[tbl, byte_off, undef, mask, align],
+            );
+            let f = self.m.extract(block, r, 0);
+            let phys = self.m.cast(block, Cast::Bitcast, f, i32t);
+            self.flags |= flags::RAW_BUFFERS;
+            let null = self.m.i32(limit);
+            let clamped = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[phys, null]);
+            self.m.tag(clamped, super::bitcode::Tag::Clamp);
+            clamped
+        } else if !sampler && limit != 0 {
             let null = self.m.i32(limit);
             let i32t = self.t.i32;
             let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, null]);
@@ -968,7 +1008,14 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        let built = container::build(&parts);
+        #[cfg(windows)]
+        if super::validator::dxc_opt_on()
+            && let Some(opt) = super::validator::optimise_container(&built, &bitcode)
+        {
+            return opt;
+        }
+        built
     }
 
     /// The user-data buffer's annotation carries its size, known only now.

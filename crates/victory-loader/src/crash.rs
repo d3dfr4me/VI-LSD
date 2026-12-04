@@ -496,6 +496,13 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
+    if std::env::var_os("VICTORY_CRASH_STACKS").is_some_and(|v| v == "1") {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static DUMPED: AtomicBool = AtomicBool::new(false);
+        if !DUMPED.swap(true, Ordering::AcqRel) {
+            crate::stacks::dump_stacks();
+        }
+    }
 }
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),

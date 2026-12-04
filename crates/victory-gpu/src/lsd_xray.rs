@@ -179,6 +179,62 @@ pub(crate) fn s05_mark_dirty(at: usize, len: usize) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Victory-LSD: Push-based dirty queue for `stream05` & `gfx09`
+// (`VICTORY_LSD_PUSH_REFRESH=1`, default ON when `stream05` or `gfx09` is ON)
+// ---------------------------------------------------------------------------
+// Writers (`s05_mark_dirty`, `gfx09_mark_dirty`, `gfx09_quiet_unguard_page`)
+// push dirty intervals here; `shadow::flush_lsd_push_dirty()` drains once per
+// submission so clean `stream05` & `gfx09` shadows never emit `Step::Refresh`.
+
+pub(crate) fn push_refresh_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        (stream05_on() || gfx09_on())
+            && std::env::var_os("VICTORY_LSD_PUSH_REFRESH").is_none_or(|v| v != "0")
+    })
+}
+
+static LSD_PUSH_HAS_DIRTY: AtomicBool = AtomicBool::new(false);
+static LSD_PUSH_DIRTY: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+#[inline]
+pub(crate) fn lsd_push_dirty(a: usize, b: usize) {
+    if !push_refresh_on() || a >= b {
+        return;
+    }
+    LSD_PUSH_DIRTY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((a, b));
+    LSD_PUSH_HAS_DIRTY.store(true, Ordering::Release);
+}
+
+pub(crate) fn lsd_drain_push_dirty() -> Vec<(usize, usize)> {
+    if !LSD_PUSH_HAS_DIRTY.swap(false, Ordering::AcqRel) {
+        return Vec::new();
+    }
+    let mut raw = {
+        let mut q = LSD_PUSH_DIRTY.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut *q)
+    };
+    if raw.len() <= 1 {
+        return raw;
+    }
+    raw.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw.len());
+    for (a, b) in raw {
+        if let Some(last) = merged.last_mut()
+            && a <= last.1
+        {
+            last.1 = last.1.max(b);
+        } else {
+            merged.push((a, b));
+        }
+    }
+    merged
+}
+
 /// Same as `s05_mark_dirty`, plus propagates DirectStorage writes made through
 /// Arena #1 (`0x01..0x04`) physical-page aliases into their `0x05..0x08` views.
 pub(crate) fn s05_mark_dirty_with_aliases(at: usize, len: usize) {
@@ -296,22 +352,30 @@ pub(crate) fn gfx09_page_gen(abs_page: usize) -> u32 {
     }
 }
 
-/// Returns `true` iff every 64 KiB page in `[start, end)` lies in `gfx09` AND has
-/// been proven `Unlock`/`Unmap`-managed (`gen >= 0x8000_0002`, i.e. >= 2 writes).
+/// Returns `true` iff every 4 KiB page in `[start, end)` lies in `gfx09` AND has
+/// been proven `Unlock`/`Unmap`-managed (`4k_gen >= 0x8000_0002`, i.e. >= 2 writes).
 #[inline]
 pub(crate) fn gfx09_range_managed(start: usize, end: usize) -> bool {
     if !gfx09_on() || start < GFX09_BASE || end > GFX09_END || start >= end {
         return false;
     }
-    let gens = gfx09_gens();
-    let first = (start - GFX09_BASE) >> GFX09_PAGE_SHIFT;
-    let last = (end - 1 - GFX09_BASE) >> GFX09_PAGE_SHIFT;
-    for p in first..=last {
-        if gens[p].load(Ordering::Acquire) < 0x8000_0002 {
+    let gens4k = gfx09_4k_gens();
+    let first = (start - GFX09_BASE) >> GFX09_4K_SHIFT;
+    let last = (end - 1 - GFX09_BASE) >> GFX09_4K_SHIFT;
+    for sp in first..=last {
+        if gens4k[sp].load(Ordering::Acquire) < 0x8000_0002 {
             return false;
         }
     }
     true
+}
+
+/// Returns `true` iff all 16 4 KiB pages inside the 64 KiB page `abs_64k_page`
+/// are graduated `Unlock`/`Unmap`-managed.
+#[inline]
+pub(crate) fn gfx09_64k_all_managed(abs_64k_page: usize) -> bool {
+    let start = abs_64k_page << GFX09_PAGE_SHIFT;
+    gfx09_range_managed(start, start + (1 << GFX09_PAGE_SHIFT))
 }
 
 #[inline]
@@ -352,37 +416,32 @@ pub(crate) fn gfx09_mark_dirty(at: usize, len: usize, src: usize) {
     if a >= b {
         return;
     }
+    crate::watch::gfx09_quiet_unguard_range(a, b - a);
     let mut epoch = GFX09_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     if epoch < 0x8000_0002 {
         epoch = 0x8000_0002;
         GFX09_EPOCH.store(epoch, Ordering::Release);
     }
-    let gens = gfx09_gens();
     let gens4k = gfx09_4k_gens();
     let first_4k = (a - GFX09_BASE) >> GFX09_4K_SHIFT;
     let last_4k = (b - 1 - GFX09_BASE) >> GFX09_4K_SHIFT;
-    for sp in first_4k..=last_4k {
-        gens4k[sp].store(epoch, Ordering::Release);
-    }
-    let first = (a - GFX09_BASE) >> GFX09_PAGE_SHIFT;
-    let last = (b - 1 - GFX09_BASE) >> GFX09_PAGE_SHIFT;
     let mut marked = 0u64;
     if src < 2 {
-        for p in first..=last {
-            let cur = gens[p].load(Ordering::Acquire);
+        for sp in first_4k..=last_4k {
+            let cur = gens4k[sp].load(Ordering::Acquire);
             if cur == 0 {
                 // First write: mark as 1 (stays on watch.rs in case it's a one-shot startup init).
-                let _ = gens[p].compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+                let _ = gens4k[sp].compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
             } else {
-                // 2nd+ write: graduate to lock-free pipeline and bump generation.
-                gens[p].store(epoch, Ordering::Release);
+                // 2nd+ write: graduate this 4 KiB page to lock-free pipeline and bump generation.
+                gens4k[sp].store(epoch, Ordering::Release);
                 marked += 1;
             }
         }
     } else {
-        for p in first..=last {
-            if gens[p].load(Ordering::Acquire) >= 0x8000_0002 {
-                gens[p].store(epoch, Ordering::Release);
+        for sp in first_4k..=last_4k {
+            if gens4k[sp].load(Ordering::Acquire) >= 0x8000_0002 {
+                gens4k[sp].store(epoch, Ordering::Release);
                 marked += 1;
             }
         }
@@ -391,7 +450,8 @@ pub(crate) fn gfx09_mark_dirty(at: usize, len: usize, src: usize) {
         if src < 3 {
             GFX09_STATS[src].fetch_add(1, Ordering::Relaxed);
         }
-        GFX09_STATS[3].fetch_add(marked, Ordering::Relaxed);
+        GFX09_STATS[3].fetch_add(marked.div_ceil(16), Ordering::Relaxed);
+        lsd_push_dirty(a, b);
     }
 }
 
@@ -495,6 +555,8 @@ fn write_probe_table() -> &'static Mutex<BTreeMap<u64, WriteProbeBuf>> {
 }
 
 static WRITE_PROBE_VEH_INSTALLED: AtomicBool = AtomicBool::new(false);
+static PROBED_32B_BASE: AtomicU64 = AtomicU64::new(0);
+static PROBED_32B_END: AtomicU64 = AtomicU64::new(0);
 
 fn write_probe_now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -521,8 +583,10 @@ fn ensure_write_probe_veh() {
         let rip = unsafe { (*(*info).ContextRecord).Rip };
 
         // Only handle guard faults in our probed title-GPU arenas (never thread stacks!).
+        let b32 = PROBED_32B_BASE.load(Ordering::Relaxed);
+        let e32 = PROBED_32B_END.load(Ordering::Relaxed);
         let in_probed_arena =
-            (fault_va >= 0x09_0000_0000 && fault_va < 0x09_9880_0000) || (fault_va >= 0x00_0c00_0000 && fault_va < 0x00_2000_0000);
+            (fault_va >= 0x09_0000_0000 && fault_va < 0x09_9880_0000) || (b32 != 0 && fault_va >= b32 && fault_va < e32);
         if !in_probed_arena {
             return EXCEPTION_CONTINUE_SEARCH;
         }
@@ -562,6 +626,10 @@ fn ensure_write_probe_veh() {
 pub(crate) fn arm_write_probe(buf_start: u64, buf_len: u64, copy_from: usize, copy_to: usize, arena: &'static str) {
     if write_probe_mode() < 2 || copy_from >= copy_to {
         return;
+    }
+    if arena == "32b" && PROBED_32B_BASE.load(Ordering::Relaxed) == 0 {
+        PROBED_32B_BASE.store(buf_start, Ordering::Relaxed);
+        PROBED_32B_END.store(buf_start.saturating_add(buf_len), Ordering::Relaxed);
     }
     ensure_write_probe_veh();
     let now = write_probe_now_ms();
@@ -606,12 +674,110 @@ pub(crate) fn arm_write_probe(buf_start: u64, buf_len: u64, copy_from: usize, co
 }
 
 static READBACK_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static READBACK_GEN: AtomicU64 = AtomicU64::new(0);
+static READBACK_REG_LOGS: AtomicU64 = AtomicU64::new(0);
 static READBACK_SKIPPED: AtomicU64 = AtomicU64::new(0);
 static READBACK_ALLOWED: AtomicU64 = AtomicU64::new(0);
 
-fn readback_ranges() -> &'static std::sync::RwLock<Vec<(u64, u64)>> {
-    static RANGES: OnceLock<std::sync::RwLock<Vec<(u64, u64)>>> = OnceLock::new();
-    RANGES.get_or_init(|| std::sync::RwLock::new(Vec::new()))
+struct ReadbackState {
+    ranges: Vec<(u64, u64)>,
+    snapshot: std::sync::Arc<[(u64, u64)]>,
+}
+
+fn readback_state() -> &'static std::sync::RwLock<ReadbackState> {
+    static STATE: OnceLock<std::sync::RwLock<ReadbackState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        std::sync::RwLock::new(ReadbackState {
+            ranges: Vec::new(),
+            snapshot: std::sync::Arc::from([]),
+        })
+    })
+}
+
+thread_local! {
+    static READBACK_TLS: std::cell::RefCell<(u64, std::sync::Arc<[(u64, u64)]>)> =
+        std::cell::RefCell::new((u64::MAX, std::sync::Arc::from([])));
+}
+
+#[inline]
+fn with_readback_snapshot<F: FnOnce(&[(u64, u64)]) -> bool>(f: F) -> bool {
+    let epoch = READBACK_GEN.load(Ordering::Acquire);
+    READBACK_TLS.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if cache.0 != epoch {
+            let r = readback_state().read().unwrap_or_else(|e| e.into_inner());
+            cache.1 = std::sync::Arc::clone(&r.snapshot);
+            cache.0 = READBACK_GEN.load(Ordering::Acquire);
+        }
+        f(&cache.1)
+    })
+}
+
+/// Binary-search check on sorted, disjoint intervals: is `[start, end)` fully covered?
+#[inline]
+fn intervals_cover(r: &[(u64, u64)], start: u64, end: u64) -> bool {
+    let idx = r.partition_point(|&(s, _)| s <= start);
+    idx > 0 && r[idx - 1].1 >= end
+}
+
+/// Binary-search check on sorted, disjoint intervals: does `[start, end)` overlap any interval?
+#[inline]
+fn intervals_overlap(r: &[(u64, u64)], start: u64, end: u64) -> bool {
+    let idx = r.partition_point(|&(_, e)| e <= start);
+    idx < r.len() && r[idx].0 < end
+}
+
+fn intervals_insert(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) -> bool {
+    if intervals_cover(ranges, start, end) {
+        return false;
+    }
+    let lo = ranges.partition_point(|&(_, e)| e < start);
+    let hi = ranges.partition_point(|&(s, _)| s <= end);
+    if lo == hi {
+        ranges.insert(lo, (start, end));
+    } else {
+        let merged_start = start.min(ranges[lo].0);
+        let merged_end = end.max(ranges[hi - 1].1);
+        ranges[lo] = (merged_start, merged_end);
+        if lo + 1 < hi {
+            ranges.drain(lo + 1..hi);
+        }
+    }
+    true
+}
+
+fn intervals_remove(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) -> bool {
+    let lo = ranges.partition_point(|&(_, e)| e <= start);
+    let hi = ranges.partition_point(|&(s, _)| s < end);
+    if lo == hi {
+        return false;
+    }
+    let left = (ranges[lo].0 < start).then_some((ranges[lo].0, start));
+    let right = (ranges[hi - 1].1 > end).then_some((end, ranges[hi - 1].1));
+    match (left, right) {
+        (None, None) => {
+            ranges.drain(lo..hi);
+        }
+        (Some(only), None) | (None, Some(only)) => {
+            ranges[lo] = only;
+            if lo + 1 < hi {
+                ranges.drain(lo + 1..hi);
+            }
+        }
+        (Some(l), Some(r)) => {
+            if hi - lo == 1 {
+                ranges[lo] = l;
+                ranges.insert(lo + 1, r);
+            } else {
+                ranges[lo] = l;
+                ranges[lo + 1] = r;
+                if lo + 2 < hi {
+                    ranges.drain(lo + 2..hi);
+                }
+            }
+        }
+    }
+    true
 }
 
 /// Register a guest VA range `[start, start + len)` that the title explicitly
@@ -622,38 +788,56 @@ pub(crate) fn register_readback_range(start: u64, len: u64, source: &'static str
         return;
     }
     let end = start.saturating_add(len);
-    // Fast read-lock check: already covered?
+    if READBACK_COUNT.load(Ordering::Acquire) > 0
+        && with_readback_snapshot(|r| intervals_cover(r, start, end))
     {
-        let r = readback_ranges().read().unwrap_or_else(|e| e.into_inner());
-        if r.iter().any(|&(s, e)| s <= start && end <= e) {
-            return;
-        }
-    }
-    let mut w = readback_ranges().write().unwrap_or_else(|e| e.into_inner());
-    if w.iter().any(|&(s, e)| s <= start && end <= e) {
         return;
     }
-    w.push((start, end));
-    // Keep sorted and coalesce touching/overlapping ranges.
-    w.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(w.len());
-    for (s, e) in w.drain(..) {
-        if let Some(last) = merged.last_mut()
-            && s <= last.1
-        {
-            last.1 = last.1.max(e);
-        } else {
-            merged.push((s, e));
+    let count = {
+        let mut w = readback_state().write().unwrap_or_else(|e| e.into_inner());
+        if !intervals_insert(&mut w.ranges, start, end) {
+            return;
         }
+        w.snapshot = std::sync::Arc::from(w.ranges.as_slice());
+        let count = w.ranges.len();
+        READBACK_COUNT.store(count, Ordering::Release);
+        READBACK_GEN.fetch_add(1, Ordering::Release);
+        count
+    };
+    let n = READBACK_REG_LOGS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        tracing::info!(
+            target: "victory_gpu::host",
+            "[LSD-READBACK] registered {source}: va={start:#012x} len={}KB (total_ranges={count}, reg#{n})",
+            len >> 10,
+        );
+    } else {
+        tracing::debug!(
+            target: "victory_gpu::host",
+            "[LSD-READBACK] registered {source}: va={start:#012x} len={}KB (total_ranges={count})",
+            len >> 10,
+        );
     }
-    *w = merged;
-    let count = w.len();
-    READBACK_COUNT.store(count, Ordering::Release);
-    tracing::info!(
-        target: "victory_gpu::host",
-        "[LSD-READBACK] registered {source}: va={start:#012x} len={}KB (total_ranges={count})",
-        len >> 10,
-    );
+}
+
+/// Unregister a guest VA range `[start, start + len)` when its backing
+/// readback `Resource` is released so freed VAs do not leak or cause stale
+/// readback false positives when reused.
+pub(crate) fn unregister_readback_range(start: u64, len: u64) {
+    if READBACK_COUNT.load(Ordering::Acquire) == 0 || start == 0 || len == 0 {
+        return;
+    }
+    let end = start.saturating_add(len);
+    if !with_readback_snapshot(|r| intervals_overlap(r, start, end)) {
+        return;
+    }
+    let mut w = readback_state().write().unwrap_or_else(|e| e.into_inner());
+    if !intervals_remove(&mut w.ranges, start, end) {
+        return;
+    }
+    w.snapshot = std::sync::Arc::from(w.ranges.as_slice());
+    READBACK_COUNT.store(w.ranges.len(), Ordering::Release);
+    READBACK_GEN.fetch_add(1, Ordering::Release);
 }
 
 /// Returns `true` if `[start, start + len)` overlaps any registered CPU-readback range.
@@ -663,16 +847,7 @@ pub(crate) fn overlaps_readback(start: u64, len: u64) -> bool {
         return false;
     }
     let end = start.saturating_add(len);
-    let r = readback_ranges().read().unwrap_or_else(|e| e.into_inner());
-    for &(s, e) in r.iter() {
-        if s >= end {
-            break;
-        }
-        if e > start {
-            return true;
-        }
-    }
-    false
+    with_readback_snapshot(|r| intervals_overlap(r, start, end))
 }
 
 /// Returns `true` if the entire buffer `[start, start + len)` is covered by a
@@ -685,16 +860,7 @@ pub(crate) fn covers_readback(start: u64, len: u64) -> bool {
         return false;
     }
     let end = start.saturating_add(len);
-    let r = readback_ranges().read().unwrap_or_else(|e| e.into_inner());
-    for &(s, e) in r.iter() {
-        if s > start {
-            break;
-        }
-        if e >= end {
-            return true;
-        }
-    }
-    false
+    with_readback_snapshot(|r| intervals_cover(r, start, end))
 }
 
 #[inline]
@@ -785,10 +951,14 @@ extern "C" fn lsd_grc_readback_copy_hook(rb: *const u8, cmd_list: usize) {
 extern "C" fn lsd_grc_buf_unlock_hook(lock: *mut u8) {
     let mut suppress_unmap = false;
     if !lock.is_null() {
-        let read_only = unsafe { *lock.add(0x3c) };
+        // [lock + 0x3c] == grcLockFlags bitmask: bit 0 (0x1) = grcsRead, bit 1 (0x2) = grcsWrite.
+        // Note: `0x5` (0x1 | 0x4) at 0x3a0138e is a persistently-locked vertex ring (writes while
+        // locked and only unlocks on wrap), so it MUST stay on `GetWriteWatch` (`is_read_only = true`).
+        let lock_flags = unsafe { *lock.add(0x3c) };
+        let is_read_only = (lock_flags & 1) != 0 && (lock_flags & 2) == 0;
         let va = unsafe { *(lock as *const u64) };
         let len = unsafe { *(lock.add(0x18) as *const u32) } as u64;
-        if read_only != 0 {
+        if is_read_only {
             if exact_readback_on() && va != 0 && len > 0 {
                 register_readback_range(va, len, "GRC_UNLOCK_READ");
             }
@@ -796,21 +966,18 @@ extern "C" fn lsd_grc_buf_unlock_hook(lock: *mut u8) {
             // must NOT be treated as a full-resource write!
             suppress_unmap = true;
         } else if gfx09_on() {
-            let res = unsafe { *(lock.add(0x10) as *const usize) };
-            let begin = unsafe { *(lock.add(0x20) as *const usize) };
-            let end = unsafe { *(lock.add(0x28) as *const usize) };
-            if res != 0 && end > begin {
-                // `Unlock` will forward exact `D3D12_RANGE { begin, end }` to `ID3D12Resource::Unmap`.
-                suppress_unmap = false;
-            } else {
-                // Either `m_Resource == NULL` (Unmap won't be called) or `end == 0`
-                // (`Unlock` would pass NULL to Unmap on the whole parent resource).
-                // Mark the exact locked sub-buffer `[va, va + len)` here and suppress `Unmap`.
-                if va != 0 && len > 0 {
-                    gfx09_mark_dirty(va as usize, len as usize, 0);
+            // Mark/graduate strictly interior 4 KiB pages fully owned by this buffer
+            // regardless of `m_Resource`, because `ID3D12Resource::Unmap` does not see
+            // sub-buffers whose parent resource has `r.data() == NULL` or different VA.
+            // Keep `suppress_unmap = false` so `Unmap` still handles small `< 4 KiB` buffers.
+            if va != 0 && len > 0 {
+                let lo = (va as usize).next_multiple_of(4096);
+                let hi = (va as usize).saturating_add(len as usize) & !4095;
+                if hi > lo {
+                    gfx09_mark_dirty(lo, hi - lo, 0);
                 }
-                suppress_unmap = true;
             }
+            suppress_unmap = false;
         }
     }
     let prev = TLS_UNLOCK_SUPPRESS_UNMAP.with(|c| {
@@ -835,6 +1002,10 @@ fn install_readback_hooks(base: u64, size: u64) {
         0xe9, 0x0b, 0x00, 0x00, 0x00, 0xcc, 0xcc, 0xcc,
         0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc,
     ];
+    // 0x4e8abe0: mov r8, rcx; mov rcx, [rcx+0x10]; test rcx, rcx; jne +1; ret
+    const UNLOCK_ORIG_PROLOGUE: [u8; 13] = [
+        0x49, 0x89, 0xc8, 0x48, 0x8b, 0x49, 0x10, 0x48, 0x85, 0xc9, 0x75, 0x01, 0xc3,
+    ];
     if size <= RVA_COPY + 16 {
         return;
     }
@@ -848,19 +1019,21 @@ fn install_readback_hooks(base: u64, size: u64) {
         let p_lock = (base + RVA_LOCK) as *mut u8;
         let p_copy = (base + RVA_COPY) as *mut u8;
         let p_unlock = (base + RVA_UNLOCK) as *mut u8;
+        let p_unlock_orig = (base + RVA_UNLOCK_ORIG) as *mut u8;
 
         let ok_lock = std::slice::from_raw_parts(p_lock, 12) == LOCK_PROLOGUE;
         let ok_copy = std::slice::from_raw_parts(p_copy, 12) == COPY_PROLOGUE;
         let ok_unlock = std::slice::from_raw_parts(p_unlock, 16) == UNLOCK_THUNK;
-        if !ok_lock || !ok_copy || !ok_unlock {
+        let ok_unlock_orig = std::slice::from_raw_parts(p_unlock_orig, 13) == UNLOCK_ORIG_PROLOGUE;
+        if !ok_lock || !ok_copy || !ok_unlock || !ok_unlock_orig {
             tracing::warn!(
                 target: "victory_gpu::host",
-                "[LSD-READBACK] prologue mismatch (lock={ok_lock} copy={ok_copy} unlock={ok_unlock}), skipping RAGE hooks"
+                "[LSD-READBACK] prologue mismatch (lock={ok_lock} copy={ok_copy} unlock={ok_unlock} unlock_orig={ok_unlock_orig}), skipping RAGE hooks"
             );
             return;
         }
 
-        // Allocate one 4 KiB RWX trampoline page for the 2 prologue-stolen hooks.
+        // Allocate one 4 KiB RWX trampoline page for the 3 prologue-stolen hooks.
         let tramp = VirtualAlloc(std::ptr::null(), 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) as *mut u8;
         if tramp.is_null() {
             tracing::warn!(target: "victory_gpu::host", "[LSD-READBACK] VirtualAlloc trampoline failed");
@@ -879,11 +1052,14 @@ fn install_readback_hooks(base: u64, size: u64) {
         // Trampoline 1 (offset 0x40): COPY_PROLOGUE (12B) + jmp (base + RVA_COPY + 12)
         std::ptr::copy_nonoverlapping(COPY_PROLOGUE.as_ptr(), tramp.add(0x40), 12);
         write_jmp(tramp.add(0x40 + 12), base + RVA_COPY + 12);
-        FlushInstructionCache(GetCurrentProcess(), tramp.cast(), 128);
+        // Trampoline 2 (offset 0x80): UNLOCK_ORIG_PROLOGUE (13B) + jmp (base + RVA_UNLOCK_ORIG + 13)
+        std::ptr::copy_nonoverlapping(UNLOCK_ORIG_PROLOGUE.as_ptr(), tramp.add(0x80), 13);
+        write_jmp(tramp.add(0x80 + 13), base + RVA_UNLOCK_ORIG + 13);
+        FlushInstructionCache(GetCurrentProcess(), tramp.cast(), 256);
 
         ORIG_GRC_BUF_LOCK.store(tramp as u64, Ordering::Release);
         ORIG_GRC_READBACK_COPY.store(tramp.add(0x40) as u64, Ordering::Release);
-        ORIG_GRC_BUF_UNLOCK.store(base + RVA_UNLOCK_ORIG, Ordering::Release);
+        ORIG_GRC_BUF_UNLOCK.store(tramp.add(0x80) as u64, Ordering::Release);
 
         let patch12 = |dst: *mut u8, target: usize| -> bool {
             let mut old = 0u32;
@@ -900,9 +1076,23 @@ fn install_readback_hooks(base: u64, size: u64) {
         let a = patch12(p_lock, lsd_grc_buf_lock_hook as *const () as usize);
         let b = patch12(p_copy, lsd_grc_readback_copy_hook as *const () as usize);
         let c = patch12(p_unlock, lsd_grc_buf_unlock_hook as *const () as usize);
+        // Redirect direct callers of 0x4e8abe0 -> 0x4e8abd0 (`jmp -0x15` = e9 eb ff ff ff)
+        let d = {
+            let mut old = 0u32;
+            if VirtualProtect(p_unlock_orig.cast(), 5, PAGE_EXECUTE_READWRITE, &mut old) != 0 {
+                let rel_jmp: [u8; 5] = [0xe9, 0xeb, 0xff, 0xff, 0xff];
+                std::ptr::copy_nonoverlapping(rel_jmp.as_ptr(), p_unlock_orig, 5);
+                let mut tmp = 0u32;
+                VirtualProtect(p_unlock_orig.cast(), 5, old, &mut tmp);
+                FlushInstructionCache(GetCurrentProcess(), p_unlock_orig.cast(), 5);
+                true
+            } else {
+                false
+            }
+        };
         tracing::info!(
             target: "victory_gpu::host",
-            "[LSD-READBACK] installed RAGE readback hooks (lock={a} copy={b} unlock={c}) at +0x5121690, +0x53f1950, +0x4e8abd0"
+            "[LSD-READBACK] installed RAGE readback hooks (lock={a} copy={b} unlock={c} unlock_orig={d}) at +0x5121690, +0x53f1950, +0x4e8abd0/+0x4e8abe0"
         );
     }
 }
@@ -1178,8 +1368,8 @@ pub fn unmap_evict_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_UNMAP_EVICT").is_some_and(|v| v != "0"))
 }
 
-fn unmapped_queue() -> &'static Mutex<Vec<(u64, u64)>> {
-    static Q: OnceLock<Mutex<Vec<(u64, u64)>>> = OnceLock::new();
+fn unmapped_queue() -> &'static Mutex<Vec<(u64, u64, u64)>> {
+    static Q: OnceLock<Mutex<Vec<(u64, u64, u64)>>> = OnceLock::new();
     Q.get_or_init(|| Mutex::new(Vec::new()))
 }
 
@@ -1197,8 +1387,8 @@ static UNMAP_EVICT_STATS: [AtomicU64; 10] = [
     AtomicU64::new(0), // 4: ranges pushed
     AtomicU64::new(0), // 5: shadow candidates overlapping
     AtomicU64::new(0), // 6: tex candidates overlapping
-    AtomicU64::new(0), // 7: tex rejected: still mapped
-    AtomicU64::new(0), // 8: tex rejected: not used / too recent / host_wrote
+    AtomicU64::new(0), // 7: tex rejected: still mapped (newer than unmap)
+    AtomicU64::new(0), // 8: tex rejected: too recent / host_wrote
     AtomicU64::new(0), // 9: tex rejected: strong_count > 1 or not evictable
 ];
 
@@ -1208,29 +1398,32 @@ pub(crate) fn add_unmap_diag(idx: usize, n: u64) {
     }
 }
 
-/// Push a pure-unmapped guest VA range `[start, start + len)` (called AFTER xmem locks are dropped).
+/// Push an unmapped or in-place remapped guest VA range `[start, start + len)`
+/// (called AFTER xmem locks are dropped), stamped with the current `moment()`.
 pub fn push_unmapped(start: u64, len: u64) {
     if !unmap_evict_on() || len == 0 {
         return;
     }
     UNMAP_EVICT_STATS[4].fetch_add(1, Ordering::Relaxed);
     let end = start.saturating_add(len);
+    let moment = crate::host::moment();
     let mut q = unmapped_queue().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(last) = q.last_mut()
         && last.1 == start
     {
         last.1 = end;
+        last.2 = last.2.max(moment);
         HAS_UNMAPPED.store(true, Ordering::Release);
         return;
     }
-    if q.len() < 8192 {
-        q.push((start, end));
+    if q.len() < 16_384 {
+        q.push((start, end, moment));
         HAS_UNMAPPED.store(true, Ordering::Release);
     }
 }
 
-/// Drain and coalesce unmapped VA ranges for the fast 100 ms unmap sweep.
-pub(crate) fn drain_unmapped() -> Vec<(u64, u64)> {
+/// Drain and coalesce unmapped VA ranges `(start, end, unmap_moment)` for the fast 100 ms unmap sweep.
+pub(crate) fn drain_unmapped() -> Vec<(u64, u64, u64)> {
     let mut ranges = {
         let mut q = unmapped_queue().lock().unwrap_or_else(|e| e.into_inner());
         HAS_UNMAPPED.store(false, Ordering::Relaxed);
@@ -1239,15 +1432,16 @@ pub(crate) fn drain_unmapped() -> Vec<(u64, u64)> {
         }
         std::mem::take(&mut *q)
     };
-    ranges.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-    for (s, e) in ranges {
+    ranges.sort_unstable_by_key(|&(s, e, _)| (s, e));
+    let mut merged: Vec<(u64, u64, u64)> = Vec::with_capacity(ranges.len());
+    for (s, e, m) in ranges {
         if let Some(last) = merged.last_mut()
             && s <= last.1
         {
             last.1 = last.1.max(e);
+            last.2 = last.2.max(m);
         } else {
-            merged.push((s, e));
+            merged.push((s, e, m));
         }
     }
     merged
@@ -1322,6 +1516,14 @@ pub fn set_guest_image(base: u64, size: u64) {
 pub fn ring_hook_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_RING_HOOK").is_some_and(|v| v != "0"))
+}
+
+/// Victory-LSD (`VICTORY_LSD_RING_ALIGN_256=1`): round Region 3 ring allocator
+/// alignment up to 256 bytes at the source in `game_scarlett_master.exe` so
+/// CBVs satisfy PC D3D12 256B alignment natively without dynamic table copies.
+fn ring_align_256_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_RING_ALIGN_256").is_some_and(|v| v == "1"))
 }
 
 static RING_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
@@ -1509,6 +1711,7 @@ pub(crate) fn publish_tls_ring_dirty() {
 
 extern "C" fn lsd_ring_hook_1(ctx: usize, size: u32, align: u32) -> usize {
     let orig_addr = ORIG_RING_1.load(Ordering::Relaxed) as usize;
+    let align = if ring_align_256_on() { align.max(256) } else { align };
     // SAFETY: valid guest function at image_base + 0x4d9f410 with Win64 ABI.
     let orig: extern "C" fn(usize, u32, u32) -> usize = unsafe { std::mem::transmute(orig_addr) };
     let ptr = orig(ctx, size, align);
@@ -1518,6 +1721,7 @@ extern "C" fn lsd_ring_hook_1(ctx: usize, size: u32, align: u32) -> usize {
 
 extern "C" fn lsd_ring_hook_2(ctx: usize, size: u32, align: u32) -> usize {
     let orig_addr = ORIG_RING_2.load(Ordering::Relaxed) as usize;
+    let align = if ring_align_256_on() { align.max(256) } else { align };
     // SAFETY: valid guest function at image_base + 0x4e32450 with Win64 ABI.
     let orig: extern "C" fn(usize, u32, u32) -> usize = unsafe { std::mem::transmute(orig_addr) };
     let ptr = orig(ctx, size, align);
@@ -1881,18 +2085,25 @@ fn fh_init_regions() {
 }
 
 #[inline(always)]
-fn fh_addr_in_regions(addr: usize) -> bool {
+fn fh_mark_if_overlaps_regions(anchor: usize, addr: usize, len: usize) -> bool {
+    let end = addr.saturating_add(len);
+    let mut hit = false;
     for r in &FH_REGIONS {
         let e = r.1.load(Ordering::Relaxed) as usize;
         if e == 0 {
             break;
         }
         let b = r.0.load(Ordering::Relaxed) as usize;
-        if addr >= b && addr < e {
-            return true;
+        if addr < e && end > b {
+            let lo = addr.max(b);
+            let hi = end.min(e);
+            if hi > lo {
+                fh_mark_dirty_range(anchor, lo, hi - lo);
+                hit = true;
+            }
         }
     }
-    false
+    hit
 }
 
 extern "C" fn lsd_frame_heap_flip_hook() {
@@ -1914,9 +2125,7 @@ extern "C" fn lsd_sys_flush_cache_hook(addr: usize, len: usize) {
     }
     if FH_REGIONS_INIT.load(Ordering::Acquire) {
         let anchor = FH_ANCHOR.load(Ordering::Relaxed) as usize;
-        let max_span = FH_WORDS * 64 * 4096;
-        if anchor != 0 && addr >= anchor && addr - anchor < max_span && fh_addr_in_regions(addr) {
-            fh_mark_dirty_range(anchor, addr, len);
+        if anchor != 0 && fh_mark_if_overlaps_regions(anchor, addr, len) {
             FH_STATS[5].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -2562,6 +2771,64 @@ pub(crate) fn record_update_prof(watch_us: u64, stale_us: u64, nw_us: u64, nw_by
     }
 }
 
+// ---------------------------------------------------------------------------
+// Refresh-front & push-skip diagnostic counters (zero overhead when XRAY off)
+// ---------------------------------------------------------------------------
+static RF_PROF: [AtomicU64; 9] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+];
+static PUSH_SKIP_PROF: [AtomicU64; 10] = [
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+    AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0),
+];
+
+fn rf_top_table() -> &'static Mutex<HashMap<u64, (u64, u64, u64)>> {
+    static MAP: OnceLock<Mutex<HashMap<u64, (u64, u64, u64)>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[inline]
+pub(crate) fn record_rf_prof(
+    filt_us: u64,
+    ask_us: u64,
+    wide_us: u64,
+    dirty_spans: u64,
+    due_tex: u64,
+    tex_sum_us: u64,
+    span_sum_us: u64,
+    max_item_us: u64,
+) {
+    RF_PROF[0].fetch_add(filt_us, Ordering::Relaxed);
+    RF_PROF[1].fetch_add(ask_us, Ordering::Relaxed);
+    RF_PROF[2].fetch_add(wide_us, Ordering::Relaxed);
+    RF_PROF[3].fetch_add(dirty_spans, Ordering::Relaxed);
+    RF_PROF[4].fetch_add(due_tex, Ordering::Relaxed);
+    RF_PROF[5].fetch_add(1, Ordering::Relaxed);
+    RF_PROF[6].fetch_add(tex_sum_us, Ordering::Relaxed);
+    RF_PROF[7].fetch_add(span_sum_us, Ordering::Relaxed);
+    RF_PROF[8].fetch_add(max_item_us, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn record_rf_span(va: u64, len: u64, elapsed_us: u64) {
+    if elapsed_us >= 15
+        && let Ok(mut map) = rf_top_table().try_lock()
+    {
+        let e = map.entry(va).or_insert((len, 0, 0));
+        e.1 += 1;
+        e.2 += elapsed_us;
+    }
+}
+
+#[inline]
+pub(crate) fn add_ps_prof(idx: usize) {
+    if on() && idx < PUSH_SKIP_PROF.len() {
+        PUSH_SKIP_PROF[idx].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 pub(crate) fn record_copy_up(start: u64, len: u64, wc: bool, card: bool, bytes: u64, elapsed_us: u64) {
     if !on() || bytes == 0 {
         return;
@@ -2824,6 +3091,47 @@ pub(crate) fn maybe_report() {
             nw_us as f64 / 1000.0,
             nw_b as f64 / (1024.0 * 1024.0),
         );
+        let rf_filt = RF_PROF[0].swap(0, Ordering::Relaxed);
+        let rf_ask = RF_PROF[1].swap(0, Ordering::Relaxed);
+        let rf_wide = RF_PROF[2].swap(0, Ordering::Relaxed);
+        let rf_sp = RF_PROF[3].swap(0, Ordering::Relaxed);
+        let rf_tx = RF_PROF[4].swap(0, Ordering::Relaxed);
+        let rf_fl = RF_PROF[5].swap(0, Ordering::Relaxed);
+        let rf_tx_sum = RF_PROF[6].swap(0, Ordering::Relaxed);
+        let rf_sp_sum = RF_PROF[7].swap(0, Ordering::Relaxed);
+        let rf_max_sum = RF_PROF[8].swap(0, Ordering::Relaxed);
+        tracing::info!(
+            target: "victory_gpu::host",
+            "[LSD-XRAY][RF-15S] flushes={rf_fl} filter={:.1}ms ask_ahead={:.1}ms wide={:.1}ms (dirty_spans={rf_sp}, due_tex={rf_tx}) | tex_sum={:.1}ms span_sum={:.1}ms sum_max_item={:.1}ms",
+            rf_filt as f64 / 1000.0,
+            rf_ask as f64 / 1000.0,
+            rf_wide as f64 / 1000.0,
+            rf_tx_sum as f64 / 1000.0,
+            rf_sp_sum as f64 / 1000.0,
+            rf_max_sum as f64 / 1000.0,
+        );
+        if let Ok(mut map) = rf_top_table().lock() {
+            let mut rf_rows: Vec<(u64, u64, u64, u64)> = map
+                .drain()
+                .map(|(va, (len, calls, us))| (va, len, calls, us))
+                .collect();
+            rf_rows.sort_unstable_by(|a, b| b.3.cmp(&a.3));
+            for (i, (va, len, calls, us)) in rf_rows.iter().take(10).enumerate() {
+                tracing::info!(
+                    target: "victory_gpu::host",
+                    "[LSD-XRAY][RF-TOP #{:02}] va={va:#012x} len={:7} KB calls={calls:<6} time={:7.1} ms",
+                    i + 1,
+                    len / 1024,
+                    *us as f64 / 1000.0,
+                );
+            }
+        }
+        let ps: [u64; 10] = std::array::from_fn(|i| PUSH_SKIP_PROF[i].swap(0, Ordering::Relaxed));
+        tracing::info!(
+            target: "victory_gpu::host",
+            "[LSD-XRAY][PS-15S] hit={} place={} writ={} pend={} s05_gen={} g09_gen={} g09_ung={} g09_unc={} oth_arena={} title_wr={}",
+            ps[0], ps[1], ps[2], ps[3], ps[4], ps[5], ps[6], ps[7], ps[8], ps[9],
+        );
         tracing::info!(
             target: "victory_gpu::host",
             "[LSD-XRAY][COPYUP-15S] buffers={} total_time={:.1} ms copied={:.1} MB | 32b={:.1}ms({:.0}MB,c={}) stream05={:.1}ms({:.0}MB,c={}) gfx09={:.1}ms({:.0}MB,c={}) wc0a={:.1}ms({:.0}MB,c={}) oth={:.1}ms",
@@ -2900,7 +3208,14 @@ pub(crate) fn maybe_report() {
                 }
             }
             rows.sort_by(|a, b| b.6.cmp(&a.6));
-            for (i, (arena, va, len, off, rva, caller, hits)) in rows.iter().take(20).enumerate() {
+            for (i, (arena, va, len, off, rva, caller, hits)) in rows.iter().filter(|r| r.0 == "32b").take(10).enumerate() {
+                tracing::info!(
+                    target: "victory_gpu::host",
+                    "[LSD-WPROBE][{arena:<5} #{:02}] buf={va:#012x} len={}KB off={off:#x} hits={hits:<4} rip=GAME+{rva:#x} caller=GAME+{caller:#x}",
+                    i + 1, len >> 10
+                );
+            }
+            for (i, (arena, va, len, off, rva, caller, hits)) in rows.iter().filter(|r| r.0 != "32b").take(20).enumerate() {
                 tracing::info!(
                     target: "victory_gpu::host",
                     "[LSD-WPROBE][{arena:<5} #{:02}] buf={va:#012x} len={}KB off={off:#x} hits={hits:<4} rip=GAME+{rva:#x} caller=GAME+{caller:#x}",
@@ -2937,5 +3252,228 @@ pub(crate) fn maybe_report() {
                 );
             }
         }
+    }
+}
+
+/// Victory-LSD (`VICTORY_LSD_HEAP_WRITER_PROBE=1`): rate-limited `PAGE_GUARD` VEH
+/// probe on the shader-visible descriptor heap to enumerate the exact guest RIPs /
+/// callers that raw-write descriptors into placed shader-visible heaps.
+pub(crate) fn heap_writer_probe_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_HEAP_WRITER_PROBE").is_some_and(|v| v == "1"))
+}
+
+static HEAP_PROBE_START: AtomicU64 = AtomicU64::new(0);
+static HEAP_PROBE_END: AtomicU64 = AtomicU64::new(0);
+static HEAP_PROBE_VEH_INSTALLED: AtomicBool = AtomicBool::new(false);
+static HEAP_PROBE_ARMED: AtomicU64 = AtomicU64::new(0);
+static HEAP_PROBE_LAST_ARM_MS: AtomicU64 = AtomicU64::new(0);
+static HEAP_PROBE_LAST_LOG_MS: AtomicU64 = AtomicU64::new(0);
+static HEAP_PROBE_TOTAL_HITS: AtomicU64 = AtomicU64::new(0);
+static HEAP_PROBE_READ_HITS: AtomicU64 = AtomicU64::new(0);
+
+fn heap_writer_table() -> &'static Mutex<HashMap<(u64, u64, u64), (u64, u64)>> {
+    static MAP: OnceLock<Mutex<HashMap<(u64, u64, u64), (u64, u64)>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ensure_heap_writer_veh() {
+    if HEAP_PROBE_VEH_INSTALLED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
+        EXCEPTION_POINTERS, RtlCaptureStackBackTrace,
+    };
+    const STATUS_ACCESS_VIOLATION: i32 = 0xC000_0005u32 as i32;
+
+    unsafe extern "system" fn on_heap_guard(info: *mut EXCEPTION_POINTERS) -> i32 {
+        let rec = unsafe { &*(*info).ExceptionRecord };
+        if rec.ExceptionCode != STATUS_ACCESS_VIOLATION || rec.NumberParameters < 2 {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let access = rec.ExceptionInformation[0]; // 0=READ, 1=WRITE
+        if access != 1 {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let fault_va = rec.ExceptionInformation[1] as u64;
+        let hs = HEAP_PROBE_START.load(Ordering::Relaxed);
+        let he = HEAP_PROBE_END.load(Ordering::Relaxed);
+        if hs == 0 || fault_va < hs || fault_va >= he {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        // Immediately restore PAGE_READWRITE on this 4 KiB page so execution continues.
+        let page = (fault_va & !0xfff) as *const std::ffi::c_void;
+        let mut old = 0u32;
+        unsafe {
+            use windows_sys::Win32::System::Memory::{PAGE_READWRITE, VirtualProtect};
+            VirtualProtect(page, 4096, PAGE_READWRITE, &mut old);
+        }
+        HEAP_PROBE_TOTAL_HITS.fetch_add(1, Ordering::Relaxed);
+        let rip = unsafe { (*(*info).ContextRecord).Rip };
+        let rip_rva = to_guest_rva(rip).unwrap_or(0);
+        let mut c1 = 0u64;
+        let mut c2 = 0u64;
+        let mut frames = [std::ptr::null_mut(); 10];
+        let n = unsafe { RtlCaptureStackBackTrace(1, frames.len() as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+        for &f in &frames[..n] {
+            if let Some(g) = to_guest_rva(f as u64) {
+                if g == rip_rva {
+                    continue;
+                }
+                if c1 == 0 {
+                    c1 = g;
+                } else if g != c1 {
+                    c2 = g;
+                    break;
+                }
+            }
+        }
+        if let Ok(mut map) = heap_writer_table().try_lock() {
+            let slot = (fault_va - hs) / 32;
+            let e = map.entry((rip_rva, c1, c2)).or_insert((0, slot));
+            e.0 = e.0.saturating_add(1);
+        }
+        EXCEPTION_CONTINUE_EXECUTION
+    }
+    unsafe {
+        AddVectoredExceptionHandler(1, Some(on_heap_guard));
+    }
+    tracing::info!(target: "victory_gpu::host", "[LSD-HEAP-WRITERS] installed PAGE_READONLY VEH");
+}
+
+pub(crate) fn probe_heap_writers(heap_start: u64, heap_end: u64, dirty_ranges: &[(usize, usize)]) {
+    if !heap_writer_probe_on() || dirty_ranges.is_empty() {
+        return;
+    }
+    // Track the primary CBV/SRV/UAV shader-visible heap (largest heap).
+    let prev_s = HEAP_PROBE_START.load(Ordering::Relaxed);
+    let prev_e = HEAP_PROBE_END.load(Ordering::Relaxed);
+    if heap_end.saturating_sub(heap_start) > prev_e.saturating_sub(prev_s) {
+        HEAP_PROBE_START.store(heap_start, Ordering::Relaxed);
+        HEAP_PROBE_END.store(heap_end, Ordering::Relaxed);
+    }
+    if HEAP_PROBE_START.load(Ordering::Relaxed) != heap_start {
+        return;
+    }
+    ensure_heap_writer_veh();
+    let now = write_probe_now_ms();
+    let last_arm = HEAP_PROBE_LAST_ARM_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last_arm) >= 200
+        && HEAP_PROBE_LAST_ARM_MS
+            .compare_exchange(last_arm, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        let seq = HEAP_PROBE_ARMED.fetch_add(1, Ordering::Relaxed) as usize;
+        // Arm up to 8 dirty 4 KiB pages per 200ms window as PAGE_READONLY (zero read faults!).
+        let step = (dirty_ranges.len() / 8).max(1);
+        let mut armed = 0usize;
+        for idx in (0..dirty_ranges.len()).step_by(step) {
+            if armed >= 8 {
+                break;
+            }
+            let (ra, _) = dirty_ranges[(idx + seq) % dirty_ranges.len()];
+            let page = (ra & !0xfff) as *const std::ffi::c_void;
+            unsafe {
+                use windows_sys::Win32::System::Memory::{
+                    MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE, VirtualProtect,
+                    VirtualQuery,
+                };
+                let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                if VirtualQuery(page, &mut mbi, std::mem::size_of_val(&mbi)) != 0
+                    && mbi.State == MEM_COMMIT
+                    && (mbi.Protect & PAGE_GUARD) == 0
+                    && (mbi.Protect & 0xff) == PAGE_READWRITE
+                {
+                    let mut old = 0u32;
+                    if VirtualProtect(page, 4096, PAGE_READONLY, &mut old) != 0 {
+                        armed += 1;
+                    }
+                }
+            }
+        }
+    }
+    let last_log = HEAP_PROBE_LAST_LOG_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last_log) >= 10_000
+        && HEAP_PROBE_LAST_LOG_MS
+            .compare_exchange(last_log, now, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    {
+        let total_w = HEAP_PROBE_TOTAL_HITS.load(Ordering::Relaxed);
+        let total_r = HEAP_PROBE_READ_HITS.load(Ordering::Relaxed);
+        let mut rows: Vec<(u64, u64, u64, u64, u64)> = {
+            let map = heap_writer_table().lock().unwrap_or_else(|e| e.into_inner());
+            map.iter().map(|(&(r, c1, c2), &(hits, slot))| (hits, r, c1, c2, slot)).collect()
+        };
+        rows.sort_by(|a, b| b.0.cmp(&a.0));
+        tracing::info!(
+            target: "victory_gpu::host",
+            "[LSD-HEAP-WRITERS] heap={heap_start:#012x}..{heap_end:#012x} unique_stacks={} write_hits={total_w} read_hits={total_r}",
+            rows.len()
+        );
+        for (i, (hits, r, c1, c2, slot)) in rows.iter().take(20).enumerate() {
+            tracing::info!(
+                target: "victory_gpu::host",
+                "[LSD-HEAP-WRITERS] #{:02} hits={hits:<5} rip=+{r:#x} <- +{c1:#x} <- +{c2:#x} sample_slot={slot}",
+                i + 1
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod readback_tests {
+    use super::*;
+
+    #[test]
+    fn interval_insert_overlap_cover_remove() {
+        let mut r = Vec::new();
+        assert!(!intervals_overlap(&r, 10, 20));
+        assert!(!intervals_cover(&r, 10, 20));
+
+        // Insert disjoint intervals out of order
+        assert!(intervals_insert(&mut r, 100, 200));
+        assert!(intervals_insert(&mut r, 10, 20));
+        assert!(intervals_insert(&mut r, 50, 60));
+        assert_eq!(r, vec![(10, 20), (50, 60), (100, 200)]);
+
+        // Duplicate/subrange insert is a no-op
+        assert!(!intervals_insert(&mut r, 12, 18));
+        assert!(!intervals_insert(&mut r, 100, 200));
+
+        // Overlap & cover boundary checks
+        assert!(intervals_overlap(&r, 19, 25));
+        assert!(!intervals_overlap(&r, 20, 50));
+        assert!(intervals_overlap(&r, 45, 51));
+        assert!(intervals_cover(&r, 10, 20));
+        assert!(intervals_cover(&r, 120, 180));
+        assert!(!intervals_cover(&r, 15, 25));
+        assert!(!intervals_cover(&r, 5, 20));
+
+        // Touching coalesce
+        assert!(intervals_insert(&mut r, 20, 50));
+        assert_eq!(r, vec![(10, 60), (100, 200)]);
+
+        // Multi-interval bridge
+        assert!(intervals_insert(&mut r, 55, 110));
+        assert_eq!(r, vec![(10, 200)]);
+
+        // Split middle
+        assert!(intervals_remove(&mut r, 50, 100));
+        assert_eq!(r, vec![(10, 50), (100, 200)]);
+        assert!(!intervals_overlap(&r, 50, 100));
+        assert!(intervals_overlap(&r, 49, 51));
+        assert!(intervals_overlap(&r, 99, 101));
+
+        // Trim left & right across gap
+        assert!(intervals_remove(&mut r, 40, 120));
+        assert_eq!(r, vec![(10, 40), (120, 200)]);
+
+        // No-op remove in gap
+        assert!(!intervals_remove(&mut r, 40, 120));
+
+        // Remove all
+        assert!(intervals_remove(&mut r, 0, 300));
+        assert!(r.is_empty());
     }
 }

@@ -330,6 +330,11 @@ pub(crate) fn ask_ahead_kept() -> bool {
 }
 
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    let mut ignored = Vec::new();
+    ask_ahead_inner(ranges, &mut ignored);
+}
+
+fn ask_ahead_inner(ranges: &[(usize, usize)], written_gfx09: &mut Vec<usize>) {
     // The submission's one asking stands ([`ask_once`]): skip allocating,
     // checking `published()`, and sorting thousands of ranges only to return.
     if journal().kept {
@@ -339,7 +344,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
         // asking (and, asked together with others, theirs).
-        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1) && !gfx09_quiet_all_guarded(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
     if pieces.len() < 2 {
@@ -352,9 +357,14 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     while i < pieces.len() {
         let first = pieces[i].0;
         let mut last = pieces[i].1;
+        let gap = if gfx09_quiet_on() && first >= GFX09_BASE_PAGE && last <= GFX09_END_PAGE {
+            2
+        } else {
+            AHEAD_GAP
+        };
         let mut k = i + 1;
         while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
+            && pieces[k].0 <= last + gap
             && last.max(pieces[k].1) - first <= AHEAD_MAX
         {
             last = last.max(pieces[k].1);
@@ -364,6 +374,13 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         i = k;
     }
     note_hot(&written);
+    if gfx09_quiet_on() {
+        for &(page, _) in &written {
+            if page >= GFX09_BASE_PAGE && page < GFX09_END_PAGE {
+                written_gfx09.push(page);
+            }
+        }
+    }
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
     j.ahead = asked;
@@ -549,13 +566,17 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
         return;
     }
     ask_once_end();
-    ask_ahead(ranges);
-    ask_rest(ranges);
+    let mut written_gfx09 = Vec::new();
+    ask_ahead_inner(ranges, &mut written_gfx09);
+    let asked_copy = ask_rest(ranges, &mut written_gfx09);
+    if gfx09_quiet_on() && !asked_copy.is_empty() {
+        gfx09_quiet_after_ask(&asked_copy, &written_gfx09);
+    }
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
-fn ask_rest(ranges: &[(usize, usize)]) {
+fn ask_rest(ranges: &[(usize, usize)], written_gfx09: &mut Vec<usize>) -> Vec<(usize, usize)> {
     let _all = Asking::hold_all();
     let mut ahead = {
         let mut j = journal_mut();
@@ -569,7 +590,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     let sorted_len = ahead.len();
     let mut written = Vec::new();
     for &(start, end) in ranges {
-        if start >= end || published(start, end) {
+        if start >= end || published(start, end) || gfx09_quiet_all_guarded(start, end) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
@@ -586,6 +607,25 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         }
     }
     note_hot(&written);
+    if gfx09_quiet_on() {
+        for &(page, _) in &written {
+            if page >= GFX09_BASE_PAGE && page < GFX09_END_PAGE {
+                written_gfx09.push(page);
+            }
+        }
+    }
+    let asked_gfx09: Vec<(usize, usize)> = if gfx09_quiet_on() {
+        ahead
+            .iter()
+            .filter_map(|&(a, b)| {
+                let lo = a.max(GFX09_BASE_PAGE);
+                let hi = b.min(GFX09_END_PAGE);
+                (lo < hi).then_some((lo, hi))
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut j = journal_mut();
     // A number of its own, and the one this asking stands under: between
     // the two parts another thread may have asked about a range of the
@@ -598,6 +638,351 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     }
     j.kept = !ahead.is_empty();
     j.ahead = ahead;
+    asked_gfx09
+}
+
+// ---------------------------------------------------------------------------
+// Victory-LSD: Hardware-exact quiet-page guard for static `g0` `gfx09` pages
+// ---------------------------------------------------------------------------
+// 99.87% of `GetWriteWatch` (`asking the write watch: 4.6-5.2 ms/frame`) scans
+// static `g0` `gfx09` buffers that never change after loading, solely to catch
+// the tiny handful of direct-written `g0` buffers (menu + Scaleform UI).
+//
+// After `QUIET_AFTER` consecutive clean `GetWriteWatch` queries, a `g0` `gfx09`
+// 64 KiB page is promoted to `PAGE_READONLY` (preserving `PAGE_WRITECOMBINE`),
+// followed by one race-closing `GetWriteWatch(RESET)` while read-only.
+// Any subsequent CPU write triggers a single VEH fault in `on_write`, restores
+// `PAGE_READWRITE | (old & PAGE_WRITECOMBINE)`, and marks the page `Q_STICKY`
+// so it stays on `GetWriteWatch` permanently (zero missed writes, max 1 fault
+// per active `g0` page over the entire session).
+
+const GFX09_BASE: usize = crate::lsd_xray::GFX09_BASE;
+const GFX09_END: usize = crate::lsd_xray::GFX09_END;
+const GFX09_BASE_PAGE: usize = GFX09_BASE / PAGE;
+const GFX09_END_PAGE: usize = GFX09_END / PAGE;
+const GFX09_PAGES: usize = GFX09_END_PAGE - GFX09_BASE_PAGE;
+
+const Q_GUARDED: u8 = 0x80;
+const Q_WC: u8 = 0x40;
+const Q_STICKY: u8 = 0x20;
+const Q_OPENING: u8 = 0x10;
+const QUIET_AFTER: u8 = 8;
+const QUIET_PROMOTE_CAP: usize = 256; // 16 MiB per submission
+
+static GFX09_KERNEL_WRITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+// [0] = currently quiet-guarded 64 KiB pages, [1] = total VEH fault unguards (sticky active)
+static GFX09_QUIET_STATS: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+pub(crate) fn gfx09_quiet_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::lsd_xray::gfx09_on()
+            && std::env::var_os("VICTORY_LSD_GFX09_QUIET").is_none_or(|v| v != "0")
+    })
+}
+
+pub(crate) fn gfx09_quiet_stats() -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (GFX09_QUIET_STATS[0].load(Relaxed), GFX09_QUIET_STATS[1].load(Relaxed))
+}
+
+#[inline]
+fn gfx09_quiet_table() -> &'static [std::sync::atomic::AtomicU8] {
+    static TABLE: std::sync::OnceLock<Box<[std::sync::atomic::AtomicU8]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut v = Vec::with_capacity(GFX09_PAGES);
+        for _ in 0..GFX09_PAGES {
+            v.push(std::sync::atomic::AtomicU8::new(0));
+        }
+        v.into_boxed_slice()
+    })
+}
+
+#[inline]
+pub(crate) fn gfx09_quiet_is_guarded(abs_page: usize) -> bool {
+    if !gfx09_quiet_on() {
+        return false;
+    }
+    let idx = abs_page.wrapping_sub(GFX09_BASE_PAGE);
+    if idx < GFX09_PAGES {
+        gfx09_quiet_table()[idx].load(std::sync::atomic::Ordering::Acquire) & Q_GUARDED != 0
+    } else {
+        false
+    }
+}
+
+#[inline]
+pub(crate) fn gfx09_quiet_all_guarded(start: usize, end: usize) -> bool {
+    if !gfx09_quiet_on() || start < GFX09_BASE || end > GFX09_END || start >= end {
+        return false;
+    }
+    let table = gfx09_quiet_table();
+    let first = (start / PAGE) - GFX09_BASE_PAGE;
+    let last = end.div_ceil(PAGE) - GFX09_BASE_PAGE;
+    for p in first..last {
+        if table[p].load(std::sync::atomic::Ordering::Acquire) & Q_GUARDED == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn gfx09_quiet_covered_with_ahead(first: usize, last: usize, ahead: &[(usize, usize)]) -> bool {
+    if !gfx09_quiet_on() || first < GFX09_BASE_PAGE || last > GFX09_END_PAGE || first >= last {
+        return false;
+    }
+    let table = gfx09_quiet_table();
+    for p in first..last {
+        if table[p - GFX09_BASE_PAGE].load(std::sync::atomic::Ordering::Acquire) & Q_GUARDED != 0 {
+            continue;
+        }
+        if !ahead.iter().any(|&(a, b)| a <= p && p < b) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_writable_any_wc(at: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, PAGE_WRITECOMBINE, VirtualQuery,
+    };
+    // SAFETY: plain data filled in by VirtualQuery.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: valid out pointer.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    n != 0 && info.State == MEM_COMMIT && (info.Protect & !PAGE_WRITECOMBINE) == PAGE_READWRITE
+}
+
+fn gfx09_quiet_unguard_page(idx: usize, sticky: bool) -> bool {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+    use windows_sys::Win32::System::Memory::{PAGE_READWRITE, PAGE_WRITECOMBINE, VirtualProtect};
+    let cell = &gfx09_quiet_table()[idx];
+    loop {
+        let v = cell.load(Acquire);
+        if v & Q_GUARDED != 0 {
+            let wc = v & Q_WC;
+            if cell.compare_exchange(v, Q_OPENING | wc, AcqRel, Acquire).is_ok() {
+                let va = (GFX09_BASE_PAGE + idx) * PAGE;
+                let prot = PAGE_READWRITE | if wc != 0 { PAGE_WRITECOMBINE } else { 0 };
+                let mut old = 0u32;
+                // SAFETY: page was protected PAGE_READONLY by us; restoring original RW (+WC).
+                unsafe {
+                    VirtualProtect(va as *const _, PAGE, prot, &mut old);
+                }
+                cell.store(if sticky { Q_STICKY } else { 0 }, Release);
+                GFX09_QUIET_STATS[0].fetch_sub(1, Relaxed);
+                if sticky {
+                    GFX09_QUIET_STATS[1].fetch_add(1, Relaxed);
+                }
+                crate::lsd_xray::lsd_push_dirty(va, va + PAGE);
+                return true;
+            }
+            continue;
+        }
+        if v & Q_OPENING != 0 {
+            while cell.load(Acquire) & Q_OPENING != 0 {
+                std::hint::spin_loop();
+            }
+            return true;
+        }
+        if sticky {
+            // Another thread may have just finished unguarding this page right before we
+            // entered `on_write` for a simultaneous write fault.
+            if v & Q_STICKY != 0 && is_writable_any_wc((GFX09_BASE_PAGE + idx) * PAGE) {
+                return true;
+            }
+            return false;
+        }
+        if v != 0 && v & Q_STICKY == 0 {
+            let _ = cell.compare_exchange(v, 0, AcqRel, Acquire);
+        }
+        return false;
+    }
+}
+
+#[inline]
+fn gfx09_quiet_unguard_fault(at: usize) -> bool {
+    if at < GFX09_BASE || at >= GFX09_END || !gfx09_quiet_on() {
+        return false;
+    }
+    let idx = (at / PAGE) - GFX09_BASE_PAGE;
+    gfx09_quiet_unguard_page(idx, true)
+}
+
+pub(crate) fn gfx09_quiet_unguard_range(at: usize, len: usize) {
+    if len == 0 || !gfx09_quiet_on() {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let a = at.max(GFX09_BASE);
+    let b = end.min(GFX09_END);
+    if a >= b {
+        return;
+    }
+    let first = (a / PAGE) - GFX09_BASE_PAGE;
+    let last = b.div_ceil(PAGE) - GFX09_BASE_PAGE;
+    for idx in first..last {
+        gfx09_quiet_unguard_page(idx, false);
+    }
+}
+
+fn gfx09_quiet_clear_range(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    if len == 0 || !gfx09_quiet_on() {
+        return;
+    }
+    let end = at.saturating_add(len);
+    let a = at.max(GFX09_BASE);
+    let b = end.min(GFX09_END);
+    if a >= b {
+        return;
+    }
+    let table = gfx09_quiet_table();
+    let first = (a / PAGE) - GFX09_BASE_PAGE;
+    let last = b.div_ceil(PAGE) - GFX09_BASE_PAGE;
+    for idx in first..last {
+        let old = table[idx].swap(0, AcqRel);
+        if old & Q_GUARDED != 0 {
+            GFX09_QUIET_STATS[0].fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+fn gfx09_quiet_after_ask(asked: &[(usize, usize)], written_gfx09: &[usize]) {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOMBINE,
+        VirtualProtect, VirtualQuery,
+    };
+    let table = gfx09_quiet_table();
+    let mut dirty_sorted: Vec<usize> = written_gfx09.to_vec();
+    dirty_sorted.sort_unstable();
+    dirty_sorted.dedup();
+    for &abs_p in &dirty_sorted {
+        let idx = abs_p - GFX09_BASE_PAGE;
+        let v = table[idx].load(Acquire);
+        if v & (Q_GUARDED | Q_OPENING | Q_STICKY) == 0 && v != 0 {
+            let _ = table[idx].compare_exchange(v, 0, AcqRel, Acquire);
+        }
+    }
+    if GFX09_KERNEL_WRITES.load(Acquire) != 0 {
+        return;
+    }
+    let mut to_promote: Vec<usize> = Vec::new();
+    for &(lo, hi) in asked {
+        for abs_p in lo..hi {
+            if dirty_sorted.binary_search(&abs_p).is_ok() {
+                continue;
+            }
+            let idx = abs_p - GFX09_BASE_PAGE;
+            let v = table[idx].load(Acquire);
+            if v & (Q_GUARDED | Q_OPENING | Q_STICKY) != 0 {
+                continue;
+            }
+            if crate::lsd_xray::gfx09_64k_all_managed(abs_p) {
+                continue;
+            }
+            let next = v.saturating_add(1);
+            if next < QUIET_AFTER {
+                let _ = table[idx].compare_exchange(v, next, AcqRel, Acquire);
+            } else if to_promote.len() < QUIET_PROMOTE_CAP {
+                to_promote.push(abs_p);
+            }
+        }
+    }
+    if to_promote.is_empty() {
+        return;
+    }
+    to_promote.sort_unstable();
+    to_promote.dedup();
+    install();
+    let mut i = 0;
+    while i < to_promote.len() {
+        let r_first = to_promote[i];
+        let mut r_last = r_first + 1;
+        i += 1;
+        while i < to_promote.len() && to_promote[i] == r_last {
+            r_last += 1;
+            i += 1;
+        }
+        let mut cur = r_first;
+        while cur < r_last {
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let n = unsafe { VirtualQuery((cur * PAGE) as *const _, &mut info, size_of_val(&info)) };
+            if n == 0 || info.State != MEM_COMMIT {
+                cur += 1;
+                continue;
+            }
+            let reg_end_page = (info.BaseAddress as usize).saturating_add(info.RegionSize) / PAGE;
+            let sub_end = r_last.min(reg_end_page.max(cur + 1));
+            if (info.Protect & !PAGE_WRITECOMBINE) != PAGE_READWRITE {
+                cur = sub_end;
+                continue;
+            }
+            let wc = (info.Protect & PAGE_WRITECOMBINE) != 0;
+            let state = Q_GUARDED | if wc { Q_WC } else { 0 };
+            let mut armed = 0usize;
+            for abs_p in cur..sub_end {
+                let idx = abs_p - GFX09_BASE_PAGE;
+                let v = table[idx].load(Acquire);
+                if v & (Q_GUARDED | Q_OPENING | Q_STICKY) == 0 {
+                    table[idx].store(state, Release);
+                    armed += 1;
+                }
+            }
+            if armed == 0 {
+                cur = sub_end;
+                continue;
+            }
+            let mut old = 0u32;
+            let ro_prot = PAGE_READONLY | if wc { PAGE_WRITECOMBINE } else { 0 };
+            let ok = unsafe {
+                VirtualProtect((cur * PAGE) as *const _, (sub_end - cur) * PAGE, ro_prot, &mut old) != 0
+            };
+            if !ok {
+                for abs_p in cur..sub_end {
+                    let idx = abs_p - GFX09_BASE_PAGE;
+                    if table[idx].load(Acquire) == state {
+                        table[idx].store(0, Release);
+                    }
+                }
+                cur = sub_end;
+                continue;
+            }
+            GFX09_QUIET_STATS[0].fetch_add(armed as u64, Relaxed);
+            // Race-closure: check GetWriteWatch(RESET) AFTER pages are PAGE_READONLY.
+            // Any write that landed between the earlier GetWriteWatch and VirtualProtect
+            // is caught here, noted in the journal, and immediately unguarded.
+            match kernel_written(cur, sub_end) {
+                Some(dirty) => {
+                    if !dirty.is_empty() {
+                        {
+                            let mut j = journal_mut();
+                            let now = next_asking();
+                            for &(dp, parts) in &dirty {
+                                j.note(dp, parts, now);
+                            }
+                        }
+                        for &(dp, _) in &dirty {
+                            if dp >= GFX09_BASE_PAGE && dp < GFX09_END_PAGE {
+                                gfx09_quiet_unguard_page(dp - GFX09_BASE_PAGE, false);
+                            }
+                        }
+                    }
+                }
+                None => {
+                    for abs_p in cur..sub_end {
+                        gfx09_quiet_unguard_page(abs_p - GFX09_BASE_PAGE, false);
+                    }
+                }
+            }
+            cur = sub_end;
+        }
+    }
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -696,7 +1081,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         return Some(known);
     }
     // Read-only since an asking noted it: the bits first, then the journal.
-    if guarded && published(start, end) {
+    if (guarded && published(start, end)) || gfx09_quiet_all_guarded(start, end) {
         #[cfg(feature = "diagnostics")]
         {
             tally(2, 1);
@@ -790,14 +1175,16 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
 fn nothing_new_in(j: &Journal, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // The bits first, then the journal, as in `writes`.
-    let known = published(start, end);
+    let known = published(start, end) || gfx09_quiet_all_guarded(start, end);
     #[cfg(feature = "diagnostics")]
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
     if !known {
         let idx = j.ahead.partition_point(|&(a, _)| a <= first);
-        if idx == 0 || j.ahead[idx - 1].1 < last {
+        if (idx == 0 || j.ahead[idx - 1].1 < last)
+            && !gfx09_quiet_covered_with_ahead(first, last, &j.ahead)
+        {
             return false;
         }
     }
@@ -1428,6 +1815,7 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    gfx09_quiet_unguard_range(at, len);
     if len == 0 || !known_holes() {
         return;
     }
@@ -2501,6 +2889,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 pub fn writing(at: usize, len: usize) {
     crate::lsd_xray::s05_mark_dirty_with_aliases(at, len);
     crate::lsd_xray::gfx09_mark_dirty(at, len, 2);
+    gfx09_quiet_unguard_range(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -2530,6 +2919,10 @@ pub struct KernelWrite(usize, usize);
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     crate::lsd_xray::s05_mark_dirty_with_aliases(at, len);
     crate::lsd_xray::gfx09_mark_dirty(at, len, 2);
+    gfx09_quiet_unguard_range(at, len);
+    if len != 0 && at < GFX09_END && at.saturating_add(len) > GFX09_BASE {
+        GFX09_KERNEL_WRITES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
     // The kernel's write does not fault into the handler.
     materialize(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -2557,8 +2950,13 @@ impl Drop for KernelWrite {
         if self.0 == self.1 {
             return;
         }
-        crate::lsd_xray::s05_mark_dirty_with_aliases(self.0 * BLOCK, (self.1 - self.0) * BLOCK);
-        crate::lsd_xray::gfx09_mark_dirty(self.0 * BLOCK, (self.1 - self.0) * BLOCK, 2);
+        let at = self.0 * BLOCK;
+        let len = (self.1 - self.0) * BLOCK;
+        if at < GFX09_END && at.saturating_add(len) > GFX09_BASE {
+            GFX09_KERNEL_WRITES.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        crate::lsd_xray::s05_mark_dirty_with_aliases(at, len);
+        crate::lsd_xray::gfx09_mark_dirty(at, len, 2);
         let mut g = guards();
         if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
             g.kernel.swap_remove(i);
@@ -2619,6 +3017,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     }
     crate::lsd_xray::s05_mark_dirty_with_aliases(at, len);
     crate::lsd_xray::gfx09_mark_dirty(at, len, 2);
+    gfx09_quiet_unguard_range(at, len);
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
@@ -2689,6 +3088,7 @@ pub(crate) fn views_mapped(section: usize, offset: u64, len: usize) {
 /// ([`views_mapped`]). What is guarded of its pages at other views is opened,
 /// and not guarded again before the change is done ([`Remapping`]).
 pub fn title_memory_splitting(at: usize, len: usize) {
+    gfx09_quiet_unguard_range(at, len);
     let others: Vec<usize> = elsewhere(at, len).into_iter().flat_map(|(_, others)| others).collect();
     if others.is_empty() {
         return;
@@ -2925,6 +3325,7 @@ pub fn title_memory_reading_now() -> Option<Reading> {
 pub fn title_memory_remapped(at: usize, len: usize) {
     crate::lsd_xray::s05_mark_dirty(at, len);
     crate::lsd_xray::gfx09_mark_dirty(at, len, 2);
+    gfx09_quiet_unguard_range(at, len);
     if crate::lsd_xray::write_probe_on() && at >= 0x5_0000_0000 && at < 0x9_0000_0000 {
         crate::lsd_xray::s05_guard_add(10, len.div_ceil(BLOCK) as u64);
     }
@@ -2940,6 +3341,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
 pub fn title_memory_unmapping(at: usize, len: usize) {
     crate::lsd_xray::s05_mark_dirty(at, len);
     crate::lsd_xray::gfx09_mark_dirty(at, len, 2);
+    gfx09_quiet_clear_range(at, len);
     crate::texback::remapped(at, len);
     let mut g = title_memory_changed(at, len);
     if CHANGING.get().0 && len != 0 {
@@ -2965,6 +3367,14 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     crate::shadow::write_combined_freed(at, len);
+    if gfx09_quiet_on() && at < GFX09_END {
+        let flen = if len != 0 {
+            len
+        } else {
+            allocation_end(at, at).saturating_sub(at)
+        };
+        gfx09_quiet_unguard_range(at, flen);
+    }
     let mut g = guards();
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
@@ -3157,6 +3567,7 @@ pub fn title_memory_made_real(at: usize, len: usize) {
     }
     crate::lsd_xray::s05_mark_dirty(at, len);
     crate::lsd_xray::gfx09_mark_dirty(at, len, 2);
+    gfx09_quiet_unguard_range(at, len);
     let mut g = guards();
     open(&mut g, at, at.saturating_add(len));
 }
@@ -3215,6 +3626,9 @@ pub(crate) fn install() {
             };
         }
         let at = r.ExceptionInformation[1];
+        if gfx09_quiet_unguard_fault(at) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         let block = at / BLOCK;
         if crate::lsd_xray::write_probe_on()
             && at >= 0x01_0000_0000

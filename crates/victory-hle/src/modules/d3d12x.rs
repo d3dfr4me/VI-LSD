@@ -65,17 +65,22 @@ pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
     }
 }
 
-/// Keeps the host's translations of the title's shaders in `dir` (a
-/// folder of the cache) across runs, and its compiled pipelines beside it
-/// (`pipelines`).
-pub fn use_shader_cache(dir: std::path::PathBuf) {
-    #[cfg(windows)]
-    {
-        victory_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
-        victory_gpu::shader_cache::use_shader_cache(dir);
+/// Initializes the unified shader + pipeline cache under `cache_root`
+/// (`<cache_root>/shaders` and `<cache_root>/pipelines`), logging the active
+/// cache profile and warning if it differs from the last warmed profile.
+pub fn use_cache(cache_root: std::path::PathBuf, record_run: bool) -> victory_gpu::cache::CacheLayout {
+    let layout = victory_gpu::cache::init(cache_root, true);
+    if record_run {
+        victory_gpu::cache::note_run_startup(&layout);
     }
-    #[cfg(not(windows))]
-    let _ = dir;
+    layout
+}
+
+/// Legacy helper: takes `<cache_root>/shaders` and initializes the unified
+/// cache at its parent `<cache_root>`.
+pub fn use_shader_cache(dir: std::path::PathBuf) {
+    let root = dir.parent().map(std::path::Path::to_path_buf).unwrap_or(dir);
+    let _ = victory_gpu::cache::init(root, true);
 }
 
 pub(crate) fn module() -> HleModule {

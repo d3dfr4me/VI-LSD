@@ -79,7 +79,12 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
 fn helper_priority() -> Option<i32> {
     static PRIORITY: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
     *PRIORITY.get_or_init(|| {
-        std::env::var("VICTORY_HELPER_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()).map(|p| p.clamp(-2, 2))
+        let raw = std::env::var("VICTORY_HELPER_PRIORITY").ok()?;
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("time_critical") || t.eq_ignore_ascii_case("realtime") || t == "15" {
+            return Some(15); // THREAD_PRIORITY_TIME_CRITICAL
+        }
+        t.parse::<i32>().ok().map(|p| p.clamp(-2, 2))
     })
 }
 

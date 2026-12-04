@@ -162,6 +162,11 @@ pub(super) fn spare_bytes() -> u64 {
 /// submitting thread 8-9 ms a frame instead of 3 (73-93 MB, run card-3 against
 /// card-1), so it is a loss while the card waits for that thread: off by
 /// default.
+///
+/// NOTE (2026-12-02 A/B, `ab-submit-opt-2-nobar`): with `VICTORY_LSD_SEND_SPARE_MB=64`,
+/// setting `VICTORY_SEND_BAR=0` regressed `card` from 9.45 ms to 10.84 ms (`send::take`
+/// 5.5 -> 7.5 ms) because `kept()` dropped from 256 MiB (BAR) to 64 MiB (sys-RAM),
+/// causing upload-buffer pool churn. Keep `VICTORY_SEND_BAR=1` unless raising spare cap.
 fn on_card() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))

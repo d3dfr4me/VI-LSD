@@ -228,3 +228,264 @@ impl Drop for Validator {
         unsafe { release(self.object) };
     }
 }
+
+/// Victory-LSD (`VICTORY_LSD_DXC_OPT=1`): run Windows SDK `dxcompiler.dll`
+/// (`IDxcOptimizer`) LLVM optimization passes over every emitted DXIL module
+/// and verify the result with `dxil.dll` (`IDxcValidator`), falling back to the
+/// original container if any pass or validation check rejects it.
+pub(crate) fn dxc_opt_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_DXC_OPT").is_some_and(|v| v == "1"))
+}
+
+const CLSID_DXC_OPTIMIZER: Guid = Guid(
+    0xae2c_d79f,
+    0xcc22,
+    0x453f,
+    [0x9b, 0x6b, 0xb1, 0x24, 0xe7, 0xa5, 0x20, 0x4c],
+);
+const IID_IDXC_OPTIMIZER: Guid = Guid(
+    0x2574_0e2e,
+    0x9cba,
+    0x401b,
+    [0x91, 0x19, 0x4f, 0xb4, 0x2f, 0x39, 0xf2, 0x70],
+);
+const CLSID_DXC_LIBRARY: Guid = Guid(
+    0x6245_d6af,
+    0x66e0,
+    0x48fd,
+    [0x80, 0xb4, 0x4d, 0x27, 0x17, 0x96, 0x74, 0x8c],
+);
+const IID_IDXC_LIBRARY: Guid = Guid(
+    0xe520_4dc7,
+    0xd18c,
+    0x4c3c,
+    [0xbd, 0xfb, 0x85, 0x16, 0x73, 0x98, 0x0f, 0xe7],
+);
+
+struct DxcOpt {
+    opt: Object,
+    lib: Object,
+    val: Validator,
+    tier1_bufs: Vec<Vec<u16>>,
+    tier1_ptrs: Vec<*const u16>,
+    tier2_bufs: Vec<Vec<u16>>,
+    tier2_ptrs: Vec<*const u16>,
+}
+
+impl Drop for DxcOpt {
+    fn drop(&mut self) {
+        unsafe {
+            release(self.opt);
+            release(self.lib);
+        }
+    }
+}
+
+impl DxcOpt {
+    fn load() -> Option<Self> {
+        let dxil_path = Validator::default_path()?;
+        let val = Validator::load(Some(&dxil_path)).ok()?;
+        let dxc_path = dxil_path.with_file_name("dxcompiler.dll");
+        let name: Vec<u16> = dxc_path
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        unsafe {
+            let module = LoadLibraryW(name.as_ptr());
+            if module.is_null() {
+                return None;
+            }
+            let create = GetProcAddress(module, c"DxcCreateInstance".as_ptr().cast())?;
+            let create: CreateInstance = std::mem::transmute(create);
+            let mut opt = std::ptr::null_mut();
+            if create(&CLSID_DXC_OPTIMIZER, &IID_IDXC_OPTIMIZER, &mut opt) < 0 || opt.is_null() {
+                return None;
+            }
+            let mut lib = std::ptr::null_mut();
+            if create(&CLSID_DXC_LIBRARY, &IID_IDXC_LIBRARY, &mut lib) < 0 || lib.is_null() {
+                release(opt.cast());
+                return None;
+            }
+            // Exact 17-pass pipeline from ab-shader-opt-max
+            let tier1 = [
+                "-early-cse",
+                "-simplifycfg",
+                "-instcombine",
+                "-reassociate",
+                "-gvn",
+                "-licm",
+                "-sccp",
+                "-correlated-propagation",
+                "-dse",
+                "-bdce",
+                "-loop-rotate",
+                "-indvars",
+                "-dxil-loop-deletion",
+                "-adce",
+                "-dce",
+                "-simplifycfg",
+                "-hlsl-dxilfinalize",
+            ];
+            // Tier 2: Safe fallback without CFG/GVN transforms that can violate TGSM/handle phi rules
+            let tier2 = [
+                "-early-cse",
+                "-instcombine",
+                "-reassociate",
+                "-licm",
+                "-sccp",
+                "-correlated-propagation",
+                "-dse",
+                "-bdce",
+                "-adce",
+                "-dce",
+                "-hlsl-dxilfinalize",
+            ];
+            let tier1_bufs: Vec<Vec<u16>> = tier1
+                .iter()
+                .map(|s| s.encode_utf16().chain([0]).collect())
+                .collect();
+            let tier1_ptrs: Vec<*const u16> = tier1_bufs.iter().map(|b| b.as_ptr()).collect();
+            let tier2_bufs: Vec<Vec<u16>> = tier2
+                .iter()
+                .map(|s| s.encode_utf16().chain([0]).collect())
+                .collect();
+            let tier2_ptrs: Vec<*const u16> = tier2_bufs.iter().map(|b| b.as_ptr()).collect();
+            Some(Self {
+                opt: opt.cast(),
+                lib: lib.cast(),
+                val,
+                tier1_bufs,
+                tier1_ptrs,
+                tier2_bufs,
+                tier2_ptrs,
+            })
+        }
+    }
+
+    fn run_passes(&self, bc: &[u8], ptrs: &[*const u16]) -> Option<Vec<u8>> {
+        let _ = (&self.tier1_bufs, &self.tier2_bufs);
+        unsafe {
+            // IDxcLibrary::CreateBlobWithEncodingOnHeapCopy (slot 7)
+            let create_blob: unsafe extern "system" fn(
+                Object,
+                *const c_void,
+                u32,
+                u32,
+                *mut Object,
+            ) -> Hresult = method(self.lib, 7);
+            let mut in_blob: Object = std::ptr::null_mut();
+            if create_blob(self.lib, bc.as_ptr().cast(), bc.len() as u32, 0, &mut in_blob) < 0
+                || in_blob.is_null()
+            {
+                return None;
+            }
+            // IDxcOptimizer::RunOptimizer (slot 5)
+            let run_opt: unsafe extern "system" fn(
+                Object,
+                Object,
+                *const *const u16,
+                u32,
+                *mut Object,
+                *mut Object,
+            ) -> Hresult = method(self.opt, 5);
+            let mut out_mod: Object = std::ptr::null_mut();
+            let mut out_txt: Object = std::ptr::null_mut();
+            let hr = run_opt(
+                self.opt,
+                in_blob,
+                ptrs.as_ptr(),
+                ptrs.len() as u32,
+                &mut out_mod,
+                &mut out_txt,
+            );
+            release(in_blob);
+            release(out_txt);
+            if hr < 0 || out_mod.is_null() {
+                release(out_mod);
+                return None;
+            }
+            let ptr: unsafe extern "system" fn(Object) -> *const u8 = method(out_mod, 3);
+            let len: unsafe extern "system" fn(Object) -> usize = method(out_mod, 4);
+            let (at, n) = (ptr(out_mod), len(out_mod));
+            let res = if at.is_null() || n < 4 {
+                None
+            } else {
+                Some(std::slice::from_raw_parts(at, n).to_vec())
+            };
+            release(out_mod);
+            res
+        }
+    }
+}
+
+fn replace_dxil_in_container(container: &[u8], new_bc: &[u8]) -> Option<Vec<u8>> {
+    if container.len() < 32 || &container[0..4] != b"DXBC" {
+        return None;
+    }
+    let nparts = u32::from_le_bytes(container[28..32].try_into().ok()?) as usize;
+    if container.len() < 32 + nparts * 4 {
+        return None;
+    }
+    let mut parts: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(nparts);
+    let mut replaced = false;
+    for i in 0..nparts {
+        let off = u32::from_le_bytes(container[32 + i * 4..36 + i * 4].try_into().ok()?) as usize;
+        if off + 8 > container.len() {
+            return None;
+        }
+        let fourcc: [u8; 4] = container[off..off + 4].try_into().ok()?;
+        let plen = u32::from_le_bytes(container[off + 4..off + 8].try_into().ok()?) as usize;
+        if off + 8 + plen > container.len() {
+            return None;
+        }
+        let body = &container[off + 8..off + 8 + plen];
+        if &fourcc == b"DXIL" && body.len() >= 24 {
+            let pad = (4 - (new_bc.len() & 3)) & 3;
+            let mut new_body = Vec::with_capacity(24 + new_bc.len() + pad);
+            new_body.extend_from_slice(&body[..24]);
+            let total_dwords = ((24 + new_bc.len() + pad) / 4) as u32;
+            new_body[4..8].copy_from_slice(&total_dwords.to_le_bytes());
+            new_body[20..24].copy_from_slice(&(new_bc.len() as u32).to_le_bytes());
+            new_body.extend_from_slice(new_bc);
+            new_body.resize(24 + new_bc.len() + pad, 0);
+            parts.push((fourcc, new_body));
+            replaced = true;
+        } else {
+            parts.push((fourcc, body.to_vec()));
+        }
+    }
+    if !replaced {
+        return None;
+    }
+    let part_refs: Vec<(&[u8; 4], &[u8])> = parts.iter().map(|(f, b)| (f, b.as_slice())).collect();
+    Some(super::container::build(&part_refs))
+}
+
+/// Runs `IDxcOptimizer` on `bitcode` inside `container`, rebuilds the DXBC
+/// container, and validates/signs it via `dxil.dll`. Tries full Tier-1 passes
+/// first, then falls back to safe Tier-2 passes if validation fails.
+pub(crate) fn optimise_container(container: &[u8], bitcode: &[u8]) -> Option<Vec<u8>> {
+    thread_local! {
+        static STATE: std::cell::RefCell<Option<Option<DxcOpt>>> = const { std::cell::RefCell::new(None) };
+    }
+    STATE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let opt = slot.get_or_insert_with(DxcOpt::load).as_mut()?;
+        if let Some(new_bc) = opt.run_passes(bitcode, &opt.tier1_ptrs)
+            && let Some(mut rebuilt) = replace_dxil_in_container(container, &new_bc)
+            && opt.val.validate(&mut rebuilt).is_ok()
+        {
+            return Some(rebuilt);
+        }
+        if let Some(new_bc) = opt.run_passes(bitcode, &opt.tier2_ptrs)
+            && let Some(mut rebuilt) = replace_dxil_in_container(container, &new_bc)
+            && opt.val.validate(&mut rebuilt).is_ok()
+        {
+            return Some(rebuilt);
+        }
+        None
+    })
+}

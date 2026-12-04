@@ -269,6 +269,14 @@ pub(crate) struct Detached {
 
 #[cfg(windows)]
 impl Detached {
+    pub(crate) fn from_host(host: crate::host::HostList) -> Self {
+        Self {
+            host,
+            _uploads: Vec::new(),
+            _state: Default::default(),
+        }
+    }
+
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
@@ -333,6 +341,13 @@ pub(crate) fn lazy_list_host() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_LAZY_LIST_HOST").is_some_and(|v| v == "1"))
 }
 
+/// Cap for idle recycled `HostList`s (`VICTORY_LSD_IDLE_LIST_CAP`).
+///
+/// Values: `16..=512`; use `256` (recommended in `--champ`, must exceed GTA VI's
+/// ~205 lists/frame). Effect (2026-12-04, `champ-idlecap256`): raising `64 -> 256`
+/// stopped per-frame `HostList` destruction + unpooled `CreateCommittedResource`
+/// in `open_batch` (`bopen` `-72.5%`: `8.19s -> 2.51s / 15s`, `All GP harm`
+/// `14.30 -> 19.05 FPS`, `Late 16+` `21.46 FPS`, `-354 MB` WS).
 #[cfg(windows)]
 fn idle_most_count() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -350,13 +365,14 @@ fn idle_most_count() -> usize {
 /// Returns an unsubmitted `HostList` (e.g. from an abandoned `thin::Recording`)
 /// back to `IDLE` if under cap, or drops it immediately.
 #[cfg(windows)]
-pub(crate) fn recycle_unused(host: crate::host::HostList) {
+pub(crate) fn recycle_unused(mut host: crate::host::HostList) {
     if !pools() {
         return;
     }
     let cap = idle_most_count();
     if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= cap {
         host.give_prelude();
+        host.give_uav_buffers();
         return;
     }
     host.reset();
@@ -366,6 +382,10 @@ pub(crate) fn recycle_unused(host: crate::host::HostList) {
         let now = crate::host::now_ms();
         idle.0.push(Idle(host, bytes, now));
         idle.1 += bytes;
+    } else {
+        drop(idle);
+        host.give_prelude();
+        host.give_uav_buffers();
     }
 }
 
@@ -404,7 +424,7 @@ fn pools() -> bool {
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
-fn fresh_list() -> Option<crate::host::HostList> {
+pub(crate) fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
@@ -428,17 +448,19 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
-    for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
+    for (i, Detached { mut host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
         if !ran.contains(&i) {
+            host.give_uav_buffers();
             continue;
         }
         let cap = idle_most_count();
         if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= cap {
-            // Its submission has run: its prelude serves another list.
+            // Its submission has run: its prelude and UAV buffers serve another list.
             host.give_prelude();
+            host.give_uav_buffers();
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -456,12 +478,19 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             // allocators. Their submissions have run, as every idle list's.
             if let Some(secs) = idle_trim() {
                 let n = stale(idle.0.iter().map(|i| i.2), now, secs * 1000);
-                let gone: Vec<Idle> = idle.0.drain(..n).collect();
+                let mut gone: Vec<Idle> = idle.0.drain(..n).collect();
                 idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
                 TRIMMED_LISTS.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                 drop(idle);
+                for g in &mut gone {
+                    g.0.give_uav_buffers();
+                }
                 drop(gone);
             }
+        } else {
+            drop(idle);
+            host.give_prelude();
+            host.give_uav_buffers();
         }
     }
 }
@@ -1243,6 +1272,11 @@ pub(super) fn emit_group_uav_barriers(this: This, resources: &[u64]) {
     };
     with_state(this, |_, state| state.synced());
     if resources.is_empty() {
+        crate::host::gpu_xray::note_barrier(
+            &list.list,
+            crate::host::gpu_xray::BarrierKind::GlobalUav,
+            1,
+        );
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
@@ -1296,11 +1330,21 @@ pub(super) fn emit_group_uav_barriers(this: This, resources: &[u64]) {
         }
     }
     if fallback_global || uavs.is_empty() {
+        crate::host::gpu_xray::note_barrier(
+            &list.list,
+            crate::host::gpu_xray::BarrierKind::GlobalUav,
+            1,
+        );
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
     } else {
+        crate::host::gpu_xray::note_barrier(
+            &list.list,
+            crate::host::gpu_xray::BarrierKind::ScopedUav,
+            uavs.len().min(u16::MAX as usize) as u16,
+        );
         // SAFETY: an open list and live borrowed host resources.
         unsafe { list.list.ResourceBarrier(&uavs) };
     }
@@ -1362,6 +1406,31 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         if !host.is_empty() {
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
             const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+            if crate::host::gpu_xray::sampling() {
+                let mut g_uav = 0u16;
+                let mut tr = 0u16;
+                for b in &host {
+                    if b.kind == 2 && b.first.is_null() {
+                        g_uav = g_uav.saturating_add(1);
+                    } else {
+                        tr = tr.saturating_add(1);
+                    }
+                }
+                if g_uav > 0 {
+                    crate::host::gpu_xray::note_barrier(
+                        &list.list,
+                        crate::host::gpu_xray::BarrierKind::GlobalUav,
+                        g_uav,
+                    );
+                }
+                if tr > 0 {
+                    crate::host::gpu_xray::note_barrier(
+                        &list.list,
+                        crate::host::gpu_xray::BarrierKind::Transition,
+                        tr,
+                    );
+                }
+            }
             // SAFETY: the same layout; borrowed resource pointers, never
             // released through this slice.
             let host = unsafe {
@@ -1384,6 +1453,11 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
     if let Some((texture, before)) = list.transition(resource, state) {
         let state = crate::host::legal_state(texture, state);
         let barrier = crate::host::transition(texture, State(before as i32), State(state as i32));
+        crate::host::gpu_xray::note_barrier(
+            &list.list,
+            crate::host::gpu_xray::BarrierKind::Transition,
+            1,
+        );
         // SAFETY: an open list and a live texture.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
@@ -1525,7 +1599,14 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
             // SAFETY: an open list and live textures.
-            unsafe { list.list.CopyResource(to, from) };
+            {
+                let _xray = crate::host::gpu_xray::scope(
+                    &list.list,
+                    crate::host::gpu_xray::Kind::Copy,
+                    || "CopyResource".to_string(),
+                );
+                unsafe { list.list.CopyResource(to, from) };
+            }
         } else if let (Some((to, a)), Some((from, b))) = (
             crate::resource::buffer_bytes(dst),
             crate::resource::buffer_bytes(src),
@@ -1773,16 +1854,29 @@ extern "system" fn copy_texture_region(
             assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
         // SAFETY: an open list; both locations in the host's layout, naming
         // live resources; the box is the title's (same layout).
-        unsafe {
-            list.list.CopyTextureRegion(
-                (&raw const to_location).cast(),
-                x,
-                y,
-                z,
-                (&raw const from).cast(),
-                host_box,
-            )
-        };
+        {
+            let _xray = crate::host::gpu_xray::scope(
+                &list.list,
+                crate::host::gpu_xray::Kind::Copy,
+                || {
+                    if src.kind == FOOTPRINT {
+                        "CopyTexFromBuf".to_string()
+                    } else {
+                        "CopyTexRegion".to_string()
+                    }
+                },
+            );
+            unsafe {
+                list.list.CopyTextureRegion(
+                    (&raw const to_location).cast(),
+                    x,
+                    y,
+                    z,
+                    (&raw const from).cast(),
+                    host_box,
+                )
+            };
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1852,10 +1946,17 @@ fn read_back(
     // SAFETY: an open list; both locations in the host's layout (asserted
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
-    unsafe {
-        list.list
-            .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
-    };
+    {
+        let _xray = crate::host::gpu_xray::scope(
+            &list.list,
+            crate::host::gpu_xray::Kind::Copy,
+            || "CopyTexReadback".to_string(),
+        );
+        unsafe {
+            list.list
+                .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
+        };
+    }
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
 }
@@ -1984,12 +2085,22 @@ extern "system" fn clear_rtv(
         unsafe {
             if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
                 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;
+                crate::host::gpu_xray::note_barrier(
+                    &list.list,
+                    crate::host::gpu_xray::BarrierKind::Transition,
+                    1,
+                );
                 list.list.ResourceBarrier(&[crate::host::transition(
                     texture,
                     State(before as i32),
                     State(RENDER_TARGET as i32),
                 )]);
             }
+            let _xray = crate::host::gpu_xray::scope(
+                &list.list,
+                crate::host::gpu_xray::Kind::Clear,
+                || "ClearRTV".to_string(),
+            );
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
     }
@@ -2035,10 +2146,17 @@ extern "system" fn clear_dsv(
         }
         let dsv = host.dsv(texture, record.depth_desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
-        unsafe {
-            list.list
-                .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
-        };
+        {
+            let _xray = crate::host::gpu_xray::scope(
+                &list.list,
+                crate::host::gpu_xray::Kind::Clear,
+                || "ClearDSV".to_string(),
+            );
+            unsafe {
+                list.list
+                    .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            };
+        }
     }
     #[cfg(not(windows))]
     let _ = (this, handle, flags, depth, stencil, count, rects);

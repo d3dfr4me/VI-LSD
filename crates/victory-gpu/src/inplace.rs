@@ -167,6 +167,53 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     }
 }
 
+/// Opens a write-combined private buffer or window `[start, start + len)`
+/// directly in place via `OpenExistingHeapFromAddress1` (bypassing
+/// `VICTORY_INPLACE` level) so shaders read guest RAM directly with zero
+/// CPU-side copy/refresh/snapshot overhead.
+///
+/// `window` must match the `window` flag passed to `Shadow::placed` so
+/// `Shadow::drop` -> `inplace::gone(self.window, self.len)` decrements the
+/// same `STATS` counters that were incremented here.
+pub(crate) fn place_for_wc(start: u64, len: u64, window: bool) -> Option<Placed> {
+    if cover(start as usize, len as usize) != Cover::None {
+        STATS[4].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    if STATS[1].load(Ordering::Relaxed) + STATS[3].load(Ordering::Relaxed) + len > most() {
+        STATS[6].fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let at = (start & !(K64 as u64 - 1)) as usize;
+    let bytes = ((start + len.max(1)).next_multiple_of(K64 as u64) as usize) - at;
+    crate::watch::writing(at, bytes);
+    let host = crate::host::host()?;
+    match place_part(&host.device, start, len) {
+        Ok(placed) => {
+            let slot = if window { 0 } else { 2 };
+            STATS[slot].fetch_add(1, Ordering::Relaxed);
+            STATS[slot + 1].fetch_add(len, Ordering::Relaxed);
+            Some(placed)
+        }
+        Err(None) => {
+            STATS[4].fetch_add(1, Ordering::Relaxed);
+            None
+        }
+        Err(Some(e)) => {
+            if STATS[5].fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    target: "victory_gpu::host",
+                    start = format_args!("{start:#x}"),
+                    len,
+                    error = %e,
+                    "[LSD-WC-INPLACE] OpenExistingHeapFromAddress1 refused; falling back to shared_buffer"
+                );
+            }
+            None
+        }
+    }
+}
+
 /// Something placed elsewhere (`crate::port`) in the same form: counted as
 /// [`place_for`] counts, so that [`gone`] takes it off again.
 pub(crate) fn counted(window: bool, bytes: u64) {

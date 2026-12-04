@@ -17,7 +17,9 @@
 
 #[cfg(windows)]
 mod ahead;
+#[cfg(windows)]
 mod ambient;
+pub mod cache;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
@@ -58,6 +60,8 @@ mod inplace;
 mod port;
 #[cfg(windows)]
 mod land;
+#[cfg(windows)]
+mod lightprobe;
 #[cfg(windows)]
 pub mod lsd_xray;
 pub mod list;

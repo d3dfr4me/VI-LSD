@@ -74,6 +74,11 @@ pub(super) trait Work: Send {
     }
     /// Waits until a folded one is free to go.
     fn settle(_: &Self::Ask) {}
+    /// Victory-LSD (`VICTORY_LSD_SUBMIT_STEAL=1`): tries to steal and translate
+    /// queued thin work on `victory-submit` instead of sleeping.
+    fn steal(_: &Self::Ask) -> bool {
+        false
+    }
     /// Takes `next`, what its queue was given behind it, along to be done with
     /// it; or gives it back. Whether it is a submission that was taken.
     fn take_along(&mut self, next: Self) -> Result<bool, Self>
@@ -268,14 +273,42 @@ impl<W: Work> Lane<W> {
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
+                let xray = crate::host::stall_xray_on();
                 while state.asked == state.served {
                     if state.items.is_empty() {
+                        let t = xray.then(Instant::now);
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                        if let Some(t) = t {
+                            STALL_XRAY[0].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+                        }
                     } else {
+                        if crate::list::thin::submit_steal_on()
+                            && let Some(ask) = state
+                                .items
+                                .iter()
+                                .find(|e| e.what.folded())
+                                .and_then(|e| e.what.ask())
+                        {
+                            drop(state);
+                            let stole = W::steal(&ask);
+                            state = self.lock();
+                            if stole {
+                                break;
+                            }
+                            if state.asked != state.served || state.items.is_empty() {
+                                continue;
+                            }
+                        }
+                        let has_folded = xray && state.items.iter().any(|e| e.what.folded());
+                        let t = xray.then(Instant::now);
                         // It stands at something the CPU may write without
                         // a call of ours.
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
+                        if let Some(t) = t {
+                            let idx = if has_folded { 1 } else { 2 };
+                            STALL_XRAY[idx].fetch_add(t.elapsed().as_micros() as u64, Relaxed);
+                        }
                         state = back;
                         if out.timed_out() {
                             break;
@@ -297,12 +330,17 @@ impl<W: Work> Lane<W> {
         while self.step(limit) {}
     }
 
-    /// The parts of `entry`, which stands for them, in place `at`.
-    fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
+    /// Unfolds `entry` outside the line's lock, returning its parts and metadata.
+    fn unfold_parts(entry: Entry<W>) -> (u64, usize, usize, u64, Vec<W>) {
         let began = Instant::now();
         let (number, queue, runs, mark) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark);
         let parts = entry.what.unfold();
         STATS[UNFOLDING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        (number, queue, runs, mark, parts)
+    }
+
+    /// Inserts unfolded `parts` into `state` at `at`.
+    fn insert_unfolded(state: &mut State<W>, at: usize, number: u64, queue: usize, runs: usize, mark: u64, parts: Vec<W>) {
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
         for (i, what) in parts.into_iter().enumerate() {
@@ -374,11 +412,12 @@ impl<W: Work> Lane<W> {
         if entry.what.folded() {
             // Its parts take its place: behind everything before it, before
             // everything after it (they share its number; the first of them
-            // is found first).
+            // is found first). Unfolded outside the lock so submitters don't stall.
+            let (number, queue, runs, mark, parts) = Self::unfold_parts(entry);
             let mut state = self.lock();
             state.running = None;
-            let at = state.items.iter().position(|e| e.number > entry.number).unwrap_or(state.items.len());
-            Self::unfold(&mut state, at, entry);
+            let at = state.items.iter().position(|e| e.number > number).unwrap_or(state.items.len());
+            Self::insert_unfolded(&mut state, at, number, queue, runs, mark, parts);
             drop(state);
             self.moved.notify_all();
             return true;
@@ -397,11 +436,14 @@ impl<W: Work> Lane<W> {
             // (Back where it was: parts of one submission share a number.)
             if next.what.folded() {
                 let free = next.what.ask().is_none_or(|ask| W::met(&ask));
-                let mut state = self.lock();
                 if free {
-                    Self::unfold(&mut state, at, next);
+                    let (number, queue, r, mark, parts) = Self::unfold_parts(next);
+                    let mut state = self.lock();
+                    let pos = state.items.iter().position(|e| e.number > number).unwrap_or(state.items.len());
+                    Self::insert_unfolded(&mut state, pos, number, queue, r, mark, parts);
                     continue;
                 }
+                let mut state = self.lock();
                 state.items.insert(at, next);
                 break;
             }
@@ -464,6 +506,10 @@ enum Job {
         Option<(std::sync::Arc<crate::resource::HostTexture>, u32)>,
         super::Shown,
     ),
+    /// Internal upload-only host list (e.g. `VICTORY_LSD_ASYNC_HEAP_TEX=1`),
+    /// submitted asynchronously via `execute_late` without blocking or touching
+    /// title queue accounting.
+    Internal(Vec<crate::list::Detached>),
 }
 
 // SAFETY: D3D12 objects are free-threaded; a job is touched by whoever put it
@@ -510,6 +556,13 @@ impl Work for Job {
     fn settle(ask: &Ask) {
         if let Ask::Lists(recordings) = ask {
             recordings.iter().for_each(|r| r.wait());
+        }
+    }
+
+    fn steal(ask: &Ask) -> bool {
+        match ask {
+            Ask::Lists(recordings) => crate::list::thin::steal_one(recordings),
+            _ => false,
         }
     }
 
@@ -591,7 +644,7 @@ impl Work for Job {
                     return Err(next);
                 }
             }
-            Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
+            Job::Joined(..) | Job::Present(..) | Job::Lists(..) | Job::Internal(..) => return Err(next),
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
@@ -639,6 +692,12 @@ impl Work for Job {
             Job::Value(queue, wait) => {
                 if !forced {
                     crate::host::two_queues::value_passed(queue, &wait);
+                }
+            }
+            Job::Internal(lists) => {
+                match crate::host::host() {
+                    Some(host) => host.execute_late(lists, vec![0]),
+                    None => drop(lists),
                 }
             }
             Job::Run(queue, lists, order) => {
@@ -707,6 +766,9 @@ static QUEUED: AtomicU64 = AtomicU64::new(0);
 /// not met at a present; parts joined; what our thread spent taking the
 /// lists of submissions whose translation was done out of the line.
 static STATS: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+/// Victory-LSD (`VICTORY_LSD_STALL_XRAY=1`): microseconds `victory-submit` spent
+/// sleeping in `Lane::serve()` [0: empty lane, 1: waiting on thin translation, 2: waiting on fence/value].
+static STALL_XRAY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 const RUNS: usize = 0;
 const PRESENTS: usize = 1;
 const DEPTH: usize = 2;
@@ -779,9 +841,16 @@ fn started() -> bool {
             return false;
         }
         let worker = || {
-            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_TIME_CRITICAL,
+            };
+            let prio = if std::env::var_os("VICTORY_LSD_SUBMIT_PRIO").is_some_and(|v| v == "1") {
+                THREAD_PRIORITY_TIME_CRITICAL
+            } else {
+                THREAD_PRIORITY_ABOVE_NORMAL
+            };
             // SAFETY: this thread's own priority.
-            unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
+            unsafe { SetThreadPriority(GetCurrentThread(), prio) };
             crate::cores::keep_on_fast_cores("victory-submit");
             OURS.set(true);
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
@@ -838,6 +907,10 @@ pub(super) fn drain() {
 }
 
 /// A submission of `lists` to queue `this`.
+pub(super) fn submit_internal(host: crate::host::HostList) {
+    LANE.push(0, [Job::Internal(vec![crate::list::Detached::from_host(host)])]);
+}
+
 pub(super) fn submit(this: This, lists: &[This]) {
     let queue = this as usize;
     if crate::list::thin::on() {
@@ -964,6 +1037,16 @@ pub(super) fn line(frames: f64) {
         s[FORCED] / frames,
         s[JOINED] / frames
     );
+    if crate::host::stall_xray_on() {
+        let empty = STALL_XRAY[0].swap(0, Relaxed) as f64 / 1000.0 / frames;
+        let thin = STALL_XRAY[1].swap(0, Relaxed) as f64 / 1000.0 / frames;
+        let wait = STALL_XRAY[2].swap(0, Relaxed) as f64 / 1000.0 / frames;
+        let pres = crate::host::DXGI_PRESENT_US.swap(0, Relaxed) as f64 / 1000.0 / frames;
+        tracing::info!(
+            target: "victory_gpu::host",
+            "[LSD-STALL-XRAY] submit_sleep: empty={empty:.1}ms thin={thin:.1}ms wait={wait:.1}ms | dxgi_present={pres:.1}ms"
+        );
+    }
 }
 
 #[cfg(test)]

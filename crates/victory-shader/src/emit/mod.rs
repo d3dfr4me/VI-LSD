@@ -119,6 +119,7 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
+pub use bitcode::opt as shader_opt_bits;
 pub use sampler::StaticSampler;
 pub use lower::{dyn_mesh_on, host_settings, sampled_marks_on, set_host_max_wave, set_host_rdna};
 pub use rect::rect_list_gs;
@@ -194,6 +195,25 @@ pub fn early_depth() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_some_and(|v| v == "1"))
+}
+
+/// Victory-LSD (`VICTORY_LSD_CBV_AS_RAW=1`): lower heap/table CBV loads to
+/// Raw SRV (`ByteAddressBuffer`) loads so 16-byte-aligned console constant
+/// buffers can be bound directly in the 1:1 mirrored host heap without
+/// 256-byte alignment snapshotting or scratch copies. Root CBVs (`Source::Built`)
+/// stay real CBVs. Part of the translation: the shader cache keys on it.
+pub fn cbv_as_raw() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_CBV_AS_RAW").is_some_and(|v| v == "1"))
+}
+
+/// Victory-LSD (`VICTORY_LSD_INDIRECTION=1`): route non-sampler `ResourceDescriptorHeap`
+/// accesses through an 8 MiB `ByteAddressBuffer` indirection table (`SLOT_STRIDES_COUNT`
+/// `u32`s) bound at fixed slot `VIEW_LIMIT - 1` (`999_998` on NVIDIA). Breaks NVIDIA's
+/// 1M heap cap and eliminates per-draw `CopyDescriptorsSimple` for SRVs/UAVs.
+pub fn indirection_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_INDIRECTION").is_some_and(|v| v == "1"))
 }
 
 /// What a pixel program gets of its console code's early depth test.
@@ -378,33 +398,220 @@ fn parse_set(value: Option<&str>, unset: u32, all: u32) -> u32 {
     parsed.map_or(unset, |n| n & all)
 }
 
-/// Everything a translation depends on besides the container: the
-/// translator's own source (hashed at build time), the value of every
-/// `VICTORY_*` switch it reads, the host facts the device hands it (widest
-/// wave, view heap limit) and the settings above. The shader cache keys on
-/// this instead of on the whole executable, so a rebuild that leaves the
-/// translator alone keeps its translations. Call it after the device is made.
-pub fn translation_fingerprint() -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(env!("VICTORY_SHADER_SOURCE_HASH").as_bytes());
-    out.push(u8::from(cfg!(feature = "diagnostics")));
-    out.push(u8::from(cfg!(debug_assertions)));
-    for name in env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty()) {
-        out.extend_from_slice(name.as_bytes());
-        out.push(b'=');
-        if let Some(value) = std::env::var_os(name) {
-            out.extend_from_slice(value.as_encoded_bytes());
-        }
-        out.push(0);
+/// Canonical, normalized description of every translator setting that affects
+/// emitted DXIL (and therefore both the on-disk shader cache and
+/// `ID3D12PipelineLibrary`).
+///
+/// Using normalized values (rather than raw env strings) guarantees that
+/// `"1"` vs unset for a default-on switch (or `"0"` vs unset for a default-off
+/// switch) always produces the exact same cache key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShaderProfile {
+    pub source_hash: String,
+    pub host_settings: [u32; 4],
+    /// Sorted `(ENV_NAME, normalized_value)` pairs for every shader-affecting switch.
+    pub switches: Vec<(String, String)>,
+}
+
+impl ShaderProfile {
+    /// Build-time hash of `victory-shader/src`.
+    pub fn current_source_hash() -> &'static str {
+        env!("VICTORY_SHADER_SOURCE_HASH")
     }
-    out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
-    out.extend_from_slice(&lower::host_rdna().to_le_bytes());
-    out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
-    out.extend_from_slice(&shader::raw_views().to_le_bytes());
-    out.extend_from_slice(&loop_limit().to_le_bytes());
-    out.push(group_sync());
-    out.extend_from_slice(&shader_opt().to_le_bytes());
-    out
+
+    /// Captures the active translator profile for this process.
+    /// Call after host device features (`host_max_wave`, `view_heap_limit`,
+    /// `raw_views`, `host_rdna`) have been initialized.
+    pub fn current() -> Self {
+        let on_default_true = |name: &str| {
+            if std::env::var_os(name).is_none_or(|v| v != "0") { "1" } else { "0" }.to_owned()
+        };
+        let on_default_true_trim = |name: &str| {
+            if !std::env::var(name).is_ok_and(|v| v.trim() == "0") { "1" } else { "0" }.to_owned()
+        };
+        let on_default_false = |name: &str| {
+            if std::env::var_os(name).is_some_and(|v| v == "1") { "1" } else { "0" }.to_owned()
+        };
+        let is_set = |name: &str| {
+            if std::env::var_os(name).is_some() { "1" } else { "0" }.to_owned()
+        };
+        let wave_local = match std::env::var("VICTORY_WAVE_LOCAL").ok().as_deref() {
+            Some("0") => "0",
+            Some("idiom") => "idiom",
+            _ => "1",
+        }
+        .to_owned();
+        let wave_wide = match std::env::var("VICTORY_WAVE_WIDE").ok().as_deref() {
+            Some("0") => "0",
+            Some("1") => "1",
+            _ => "auto",
+        }
+        .to_owned();
+        let loops_wave = match std::env::var("VICTORY_LOOPS_WAVE").ok().as_deref().map(str::trim) {
+            Some("0") => "0",
+            Some("2") => "2",
+            _ => "auto",
+        }
+        .to_owned();
+        let b = |v: bool| if v { "1" } else { "0" }.to_owned();
+
+        let switches = vec![
+            ("VICTORY_BVH_BOUNDS".to_owned(), b(builder_bounds())),
+            ("VICTORY_BVH_FENCES".to_owned(), b(builder_fences())),
+            ("VICTORY_BVH_NO_HIT".to_owned(), b(bvh_no_hit())),
+            ("VICTORY_EARLY_DEPTH".to_owned(), b(early_depth())),
+            ("VICTORY_F16_NEAREST".to_owned(), on_default_false("VICTORY_F16_NEAREST")),
+            ("VICTORY_FILTER_3D".to_owned(), on_default_false("VICTORY_FILTER_3D")),
+            ("VICTORY_FIRSTLANE_OWN".to_owned(), on_default_false("VICTORY_FIRSTLANE_OWN")),
+            ("VICTORY_FIRST_HALF".to_owned(), on_default_true("VICTORY_FIRST_HALF")),
+            ("VICTORY_GROUP_SYNC".to_owned(), group_sync().to_string()),
+            ("VICTORY_HELPER_OWN".to_owned(), b(helper_own())),
+            ("VICTORY_LDS_BOUNDS".to_owned(), on_default_true_trim("VICTORY_LDS_BOUNDS")),
+            ("VICTORY_LDS_FIRST_INIT".to_owned(), on_default_true_trim("VICTORY_LDS_FIRST_INIT")),
+            ("VICTORY_LDS_LOOP_ATOMICS".to_owned(), on_default_true("VICTORY_LDS_LOOP_ATOMICS")),
+            ("VICTORY_LOOPS_WAVE".to_owned(), loops_wave),
+            ("VICTORY_LSD_CBV_AS_RAW".to_owned(), b(cbv_as_raw())),
+            ("VICTORY_LSD_DXC_OPT".to_owned(), on_default_false("VICTORY_LSD_DXC_OPT")),
+            ("VICTORY_LSD_DYN_MESH".to_owned(), b(dyn_mesh_on())),
+            ("VICTORY_LSD_FAST_FLOAT".to_owned(), on_default_false("VICTORY_LSD_FAST_FLOAT")),
+            ("VICTORY_LSD_INDIRECTION".to_owned(), b(indirection_on())),
+            ("VICTORY_MESH_OUTPUT_STRICT".to_owned(), is_set("VICTORY_MESH_OUTPUT_STRICT")),
+            ("VICTORY_RDNA_FLOAT".to_owned(), rdna_float().to_string()),
+            ("VICTORY_SAMPLED_MARKS".to_owned(), b(sampled_marks_on())),
+            ("VICTORY_SHADER_LOOP_LIMIT".to_owned(), loop_limit().to_string()),
+            ("VICTORY_SHADER_OPT".to_owned(), shader_opt().to_string()),
+            ("VICTORY_STRICT_JOINS".to_owned(), is_set("VICTORY_STRICT_JOINS")),
+            ("VICTORY_THREAD_TICKET".to_owned(), on_default_true("VICTORY_THREAD_TICKET")),
+            ("VICTORY_WAVE_DEEP_SKIPS".to_owned(), on_default_true("VICTORY_WAVE_DEEP_SKIPS")),
+            ("VICTORY_WAVE_LOCAL".to_owned(), wave_local),
+            ("VICTORY_WAVE_OWN_BITS".to_owned(), on_default_true("VICTORY_WAVE_OWN_BITS")),
+            ("VICTORY_WAVE_WIDE".to_owned(), wave_wide),
+        ];
+
+        Self {
+            source_hash: env!("VICTORY_SHADER_SOURCE_HASH").to_owned(),
+            host_settings: host_settings(),
+            switches,
+        }
+    }
+
+    /// Bytes hashed for the shader cache key. When `include_dyn_mesh` is false,
+    /// `VICTORY_LSD_DYN_MESH` is omitted so toggling it only re-translates mesh
+    /// shaders and preserves non-mesh cache entries.
+    pub fn fingerprint_bytes(&self, include_dyn_mesh: bool) -> Vec<u8> {
+        let mut out = Vec::with_capacity(512);
+        out.extend_from_slice(self.source_hash.as_bytes());
+        out.push(0);
+        for v in self.host_settings {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for (k, v) in &self.switches {
+            if !include_dyn_mesh && k == "VICTORY_LSD_DYN_MESH" {
+                continue;
+            }
+            out.extend_from_slice(k.as_bytes());
+            out.push(b'=');
+            out.extend_from_slice(v.as_bytes());
+            out.push(0);
+        }
+        out
+    }
+
+    /// Serializes the profile as human-readable `KEY=VALUE` lines for
+    /// `profile.txt` / `last-run-profile.txt`.
+    pub fn to_text(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!("source_hash={}\n", self.source_hash));
+        out.push_str(&format!(
+            "host_settings={},{},{},{}\n",
+            self.host_settings[0], self.host_settings[1], self.host_settings[2], self.host_settings[3]
+        ));
+        for (k, v) in &self.switches {
+            out.push_str(&format!("{k}={v}\n"));
+        }
+        out
+    }
+
+    /// Parses a profile written by [`Self::to_text`].
+    pub fn from_text(text: &str) -> Option<Self> {
+        let mut source_hash = String::new();
+        let mut host_settings = [0u32; 4];
+        let mut switches = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (k, v) = line.split_once('=')?;
+            match k {
+                "source_hash" => source_hash = v.to_owned(),
+                "host_settings" => {
+                    let parts: Vec<u32> = v.split(',').filter_map(|p| p.parse().ok()).collect();
+                    if parts.len() == 4 {
+                        host_settings = [parts[0], parts[1], parts[2], parts[3]];
+                    }
+                }
+                _ if k.starts_with("VICTORY_") => {
+                    switches.push((k.to_owned(), v.to_owned()));
+                }
+                _ => {}
+            }
+        }
+        if source_hash.is_empty() && switches.is_empty() {
+            return None;
+        }
+        Some(Self {
+            source_hash,
+            host_settings,
+            switches,
+        })
+    }
+
+    /// Lists human-readable differences between `self` (current) and `other` (saved on disk).
+    pub fn diff(&self, other: &Self) -> Vec<String> {
+        let mut diffs = Vec::new();
+        if self.source_hash != other.source_hash {
+            diffs.push(format!("translator_source ({} vs {})", &self.source_hash[..8.min(self.source_hash.len())], &other.source_hash[..8.min(other.source_hash.len())]));
+        }
+        if self.host_settings != other.host_settings {
+            diffs.push(format!("host_settings ({:?} vs {:?})", self.host_settings, other.host_settings));
+        }
+        let other_map: std::collections::HashMap<&str, &str> =
+            other.switches.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        for (k, v) in &self.switches {
+            match other_map.get(k.as_str()) {
+                Some(ov) if *ov != v.as_str() => diffs.push(format!("{k} (now={v}, cached={ov})")),
+                None => diffs.push(format!("{k} (now={v}, cached=<unset>)")),
+                _ => {}
+            }
+        }
+        diffs
+    }
+
+    /// Returns `(ENV_NAME, value)` pairs suitable for inheriting into a
+    /// standalone `victory warm` process when a switch is not already set in
+    /// the environment.
+    pub fn inheritable_env(&self) -> Vec<(String, String)> {
+        self.switches
+            .iter()
+            .filter_map(|(k, v)| {
+                if v == "auto" {
+                    return None;
+                }
+                // `is_set` switches are active whenever set to any value; skip when "0".
+                if matches!(k.as_str(), "VICTORY_MESH_OUTPUT_STRICT" | "VICTORY_STRICT_JOINS") && v == "0" {
+                    return None;
+                }
+                Some((k.clone(), v.clone()))
+            })
+            .collect()
+    }
+}
+
+/// Everything a translation depends on besides the container.
+/// Call after the host device is made.
+pub fn translation_fingerprint() -> Vec<u8> {
+    ShaderProfile::current().fingerprint_bytes(true)
 }
 
 /// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
@@ -496,6 +703,21 @@ pub struct UserData {
 /// with that on for every program, 8,551 pixel programs of the title that
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
+pub use lower::dyn_mesh_stats;
+
+/// Returns `true` when `container` contains a native mesh shader (`HwStage::Ms`).
+pub fn container_is_mesh(container: &[u8]) -> bool {
+    let Ok(c) = Container::parse(container) else {
+        return false;
+    };
+    let Some(dxil) = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC)) else {
+        return false;
+    };
+    crate::native_programs(dxil.data)
+        .map(|progs| progs.iter().any(|p| p.stage == HwStage::Ms))
+        .unwrap_or(false)
+}
+
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     match translate_plain(container) {
         Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
@@ -2775,7 +2997,7 @@ mod tests {
         let res = crate::resource::track(&p, &native.layout, native.stage, None).unwrap();
         let io = crate::io::raise(&p, &native).unwrap();
         let st = crate::structure::structure(&p).unwrap();
-        let l = super::lower::lower(&super::lower::Parts {
+        super::lower::lower(&super::lower::Parts {
             native: &native,
             p: &p,
             st: &st,
@@ -2786,8 +3008,7 @@ mod tests {
             prims: Vec::new(),
             mesh_stride: 0,
         })
-        .unwrap();
-        l
+        .unwrap()
     }
 
     #[test]
