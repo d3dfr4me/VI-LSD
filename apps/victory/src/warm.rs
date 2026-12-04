@@ -3,7 +3,7 @@
 //! `host-pipelines.bin` + `profile.txt` under the single configured cache root.
 
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -27,6 +27,79 @@ const COMMON: &str = include_str!("../../../common-pipelines.txt");
 
 fn common() -> impl Iterator<Item = &'static str> {
     COMMON.lines().map(str::trim).filter(|l| !l.is_empty())
+}
+
+/// A progress bar with the time left, for one step of the warm-up. Redrawn in
+/// place in a console; a line at a time into a pipe (the setup window reads
+/// `<label> ... <done> / <total> ... ETA <time>`).
+struct Progress {
+    label: &'static str,
+    total: usize,
+    began: Instant,
+    console: bool,
+    /// Done so far, and when the bar was last drawn.
+    state: Mutex<(usize, Option<Instant>)>,
+}
+
+impl Progress {
+    fn new(label: &'static str, total: usize) -> Self {
+        let console = std::io::stdout().is_terminal();
+        Self { label, total, began: Instant::now(), console, state: Mutex::new((0, None)) }
+    }
+
+    /// One more is done.
+    fn tick(&self) {
+        let mut state = lock(&self.state);
+        state.0 += 1;
+        let every = Duration::from_millis(if self.console { 250 } else { 1000 });
+        if state.0 < self.total && state.1.is_some_and(|at| at.elapsed() < every) {
+            return;
+        }
+        state.1 = Some(Instant::now());
+        let line = progress_line(self.label, state.0, self.total, self.began.elapsed());
+        if self.console {
+            print!("\r{line:<78}");
+            let _ = std::io::stdout().flush();
+        } else {
+            println!("{line}");
+        }
+    }
+
+    /// Prints `message` on its own line, not over the bar.
+    fn say(&self, message: &str) {
+        let mut state = lock(&self.state);
+        if self.console && state.1.take().is_some() {
+            println!();
+        }
+        println!("{message}");
+    }
+
+    fn finish(&self) {
+        if self.console && lock(&self.state).1.take().is_some() {
+            println!();
+        }
+    }
+}
+
+/// The time left is from the average pace so far, given after 5 s.
+fn progress_line(label: &str, done: usize, total: usize, elapsed: Duration) -> String {
+    const WIDTH: usize = 20;
+    let total = total.max(1);
+    let done = done.min(total);
+    let filled = done * WIDTH / total;
+    let eta = if done == total || (done > 0 && elapsed.as_secs() >= 5) {
+        let left = (elapsed.as_secs_f64() / done as f64 * (total - done) as f64).ceil() as u64;
+        let (h, m, s) = (left / 3600, left / 60 % 60, left % 60);
+        if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m:02}:{s:02}") }
+    } else {
+        "--:--".to_owned()
+    };
+    format!(
+        "{label} [{}{}] {done} / {total} ({}%) ETA {eta}",
+        "#".repeat(filled),
+        "-".repeat(WIDTH - filled),
+        done * 100 / total
+    )
 }
 
 pub struct WarmOptions {
@@ -110,7 +183,13 @@ pub fn run(opts: WarmOptions) -> Result<()> {
 
     // Step 2: Freeze static-sampler ordering from all known shaders before
     // computing the warm fingerprint or spawning workers.
-    let primed = known::prime_samplers(dir);
+    let mut shaders: Option<Progress> = None;
+    let primed = known::prime_samplers(dir, |total| {
+        shaders.get_or_insert_with(|| Progress::new("warming shaders", total)).tick();
+    });
+    if let Some(bar) = &shaders {
+        bar.finish();
+    }
     if primed > 0 {
         println!("samplers    : primed from {primed} known shaders");
     }
@@ -181,6 +260,7 @@ pub fn run(opts: WarmOptions) -> Result<()> {
         let chunks: Vec<&[usize]> = all.chunks(AT_ONCE).collect();
         let next = AtomicUsize::new(0);
         let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
+        let bar = Progress::new("compiling pipelines", all.len());
         let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
         let slow_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(layout.slow_file())?);
         let bad_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&bad_file)?);
@@ -197,11 +277,8 @@ pub fn run(opts: WarmOptions) -> Result<()> {
                                 let mut state = lock(&state);
                                 state.0.push(ms);
                                 state.1 += usize::from(!there);
-                                let count = state.0.len();
-                                if count.is_multiple_of(1000) {
-                                    println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
-                                }
                                 drop(state);
+                                bar.tick();
                                 if there {
                                     let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
                                 }
@@ -209,9 +286,10 @@ pub fn run(opts: WarmOptions) -> Result<()> {
                             rest = &rest[made.min(rest.len())..];
                             match (ended, rest.split_first()) {
                                 (Some(why), Some((&n, after))) => {
-                                    println!("pipeline {n} {}: {why}", keys[n]);
+                                    bar.say(&format!("pipeline {n} {}: {why}", keys[n]));
                                     let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
                                     lock(&state).2 += 1;
+                                    bar.tick();
                                     rest = after;
                                 }
                                 _ => break,
@@ -221,6 +299,7 @@ pub fn run(opts: WarmOptions) -> Result<()> {
                 });
             }
         });
+        bar.finish();
         let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
         times.sort_by(f64::total_cmp);
         let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
@@ -278,23 +357,22 @@ fn into_library(layout: &CacheLayout, jobs: Option<usize>, used: bool) -> Result
         all.len()
     );
     let began = Instant::now();
-    let (count, made) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let made = AtomicUsize::new(0);
+    let bar = Progress::new("loading library", all.len());
     std::thread::scope(|s| {
         for t in 0..threads {
             let these: Vec<usize> = all.iter().copied().skip(t).step_by(threads).collect();
-            let (count, made, total) = (&count, &made, all.len());
+            let (made, bar) = (&made, &bar);
             s.spawn(move || {
                 known::make(dir, &these, |_, came| {
                     let Some((_, there)) = came else { return };
                     made.fetch_add(usize::from(there), Ordering::Relaxed);
-                    let n = count.fetch_add(1, Ordering::Relaxed) + 1;
-                    if n.is_multiple_of(500) {
-                        println!("{n} of {total} in the library, {:.0} s", began.elapsed().as_secs_f64());
-                    }
+                    bar.tick();
                 });
             });
         }
     });
+    bar.finish();
     known::keep_library();
     println!(
         "{} of {} in the pipeline library in {:.0} s",
@@ -386,4 +464,18 @@ fn make_worker(layout: &CacheLayout, these: &str) -> Result<()> {
     });
     let _ = out.flush();
     std::process::exit(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_has_a_bar_and_the_time_left() {
+        let at = |done, secs| progress_line("warming", done, 4000, Duration::from_secs(secs));
+        assert_eq!(at(0, 0), "warming [--------------------] 0 / 4000 (0%) ETA --:--");
+        assert_eq!(at(1000, 60), "warming [#####---------------] 1000 / 4000 (25%) ETA 03:00");
+        assert_eq!(at(1000, 1500), "warming [#####---------------] 1000 / 4000 (25%) ETA 1:15:00");
+        assert_eq!(at(4000, 2), "warming [####################] 4000 / 4000 (100%) ETA 00:00");
+    }
 }

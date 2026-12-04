@@ -221,8 +221,9 @@ pub fn fingerprint() -> String {
 
 /// Translates (or loads from shader cache) all shaders in `known-shaders.bin`
 /// so every static sampler is discovered and written to `static-samplers.txt`
-/// before `warm` computes its fingerprint or spawns worker processes.
-pub fn prime_samplers(dir: &Path) -> usize {
+/// before `warm` computes its fingerprint or spawns worker processes. `each`
+/// is told the number of shaders after each one.
+pub fn prime_samplers(dir: &Path, mut each: impl FnMut(usize)) -> usize {
     let _ = crate::host::host();
     let mut places = Vec::new();
     walk_shaders(dir, |_stage, _hash, at, len| {
@@ -232,6 +233,7 @@ pub fn prime_samplers(dir: &Path) -> usize {
         return 0;
     };
     let mut count = 0usize;
+    let total = places.len();
     for (at, len) in places {
         let mut bytes = vec![0u8; len as usize];
         if file.seek(SeekFrom::Start(at)).is_ok()
@@ -240,6 +242,7 @@ pub fn prime_samplers(dir: &Path) -> usize {
         {
             count += 1;
         }
+        each(total);
     }
     count
 }

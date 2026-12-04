@@ -1463,7 +1463,8 @@ function Update-ActivityOutput([string]$chunk) {
         if ($null -ne $percent) {
             $win.FindName('activityProgress').IsIndeterminate = $false
             $win.FindName('activityProgress').Value = $percent
-            $win.FindName('lblActivityPercent').Text = ('{0:0}%' -f $percent)
+            $eta = if ($line -match '\bETA\s+(\d[\d:]*)') { " - ETA $($Matches[1])" } else { '' }
+            $win.FindName('lblActivityPercent').Text = ('{0:0}%{1}' -f $percent, $eta)
         } elseif ($line -match '(?i)^(?:starting|launching|loading|warming|compiling)\b') {
             $win.FindName('activityProgress').IsIndeterminate = $true
             $win.FindName('lblActivityPercent').Text = ''

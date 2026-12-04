@@ -72,7 +72,7 @@ The game follows the VRAM budget Windows gives its process and grows or shrinks 
 
    To export the exact `--champ` environment: `python lsd-bench.py --champ --print-env`
 
-4. **Warm shaders:** after the game has run once, close it and press **Warm Shaders** in `LSD-Setup.cmd`. With **Previously used or most common only** checked (the default), it compiles the pipelines your own runs used plus those listed in [`common-pipelines.txt`](common-pipelines.txt). Unchecking it compiles every known pipeline and takes much longer. The list is built into the program, so rebuild after pulling an update to it.
+4. **Warm shaders:** after the game has run once, close it and press **Warm Shaders** in `LSD-Setup.cmd`. With **Previously used or most common only** checked (the default), it compiles the pipelines your own runs used plus those listed in [`common-pipelines.txt`](common-pipelines.txt). Unchecking it compiles every known pipeline and takes much longer. A progress bar shows each step with its estimated time left. The list is built into the program, so rebuild after pulling an update to it.
 
 > [!WARNING]
 > The codebase contains many experimental and diagnostic `VICTORY_LSD_*` flags (probes, X-Ray instrumentation, rejected experiments) that are intentionally OFF in `--champ` and can cause glitches, stutter or crashes.
