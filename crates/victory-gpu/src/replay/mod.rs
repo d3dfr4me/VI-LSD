@@ -1,5 +1,5 @@
 //! One frame's D3D12 work recorded and run again, to find out what it costs
-//! the card and to try changes on it in seconds (docs/replay.md).
+//! the card and to try changes on it in seconds.
 //!
 //! [`record`] hooks the host's D3D12 objects (`hook`) and keeps what a frame
 //! needs; `snap` writes one frame down; [`play`] runs it. `wire` is what a

@@ -365,8 +365,7 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-    /// Run a captured frame's GPU work again (diagnostics builds; see
-    /// docs/replay.md).
+    /// Run a captured frame's GPU work again (diagnostics builds).
     #[cfg(all(windows, feature = "diagnostics"))]
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.

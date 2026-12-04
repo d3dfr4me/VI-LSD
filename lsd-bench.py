@@ -358,12 +358,11 @@ def build_env_from_settings(cfg: dict, force_champ: bool = False) -> dict:
         env["VICTORY_CARD_BUFFERS_MB"] = "512"
         env["VICTORY_LSD_UNMAP_EVICT"] = "1"
         env["VICTORY_LSD_LOOSE_IDLE_EVICT"] = "1"
-    elif preset == "over_8gb_champ":
-        env.pop("VICTORY_VRAM_BUDGET_MB", None)
-    else:
-        budget = int(cfg.get("vram_budget_mb") or 0)
-        if budget > 0:
-            env["VICTORY_VRAM_BUDGET_MB"] = str(budget)
+
+    # Max VRAM override: "auto" follows the budget Windows gives the process
+    vram_limit = str(cfg.get("vram_limit_mb") or "").strip()
+    if vram_limit.isdigit() and int(vram_limit) > 0:
+        env["VICTORY_VRAM_LIMIT_MB"] = vram_limit
 
     env["VICTORY_SKIP_BINK"] = "1" if cfg.get("skip_bink", True) else "0"
 

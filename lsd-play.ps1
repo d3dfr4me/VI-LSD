@@ -188,10 +188,12 @@ if ($preset -eq "under_8gb") {
     $envMap["VICTORY_CARD_BUFFERS_MB"]      = "512"
     $envMap["VICTORY_LSD_UNMAP_EVICT"]      = "1"
     $envMap["VICTORY_LSD_LOOSE_IDLE_EVICT"] = "1"
-} elseif ($preset -eq "8gb_champ") {
-    if ($cfg.vram_budget_mb -and [int]$cfg.vram_budget_mb -gt 0) {
-        $envMap["VICTORY_VRAM_BUDGET_MB"] = [string]([int]$cfg.vram_budget_mb)
-    }
+}
+
+# Max VRAM override: "auto" follows the budget Windows gives the process
+$vramLimit = 0
+if ([int]::TryParse([string]$cfg.vram_limit_mb, [ref]$vramLimit) -and $vramLimit -gt 0) {
+    $envMap["VICTORY_VRAM_LIMIT_MB"] = [string]$vramLimit
 }
 
 # Keep LOOSE windows in RAM (don't cache in VRAM)

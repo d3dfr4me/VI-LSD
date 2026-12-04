@@ -1,5 +1,5 @@
 //! Rule #1, statically: the repository only ever contains small text files
-//! that we wrote. See docs/asset-policy.md.
+//! that we wrote.
 //!
 //! This is an allowlist, not a blocklist: a file passes only if its name is
 //! on the list, it is not too big, it is text, and it does not smuggle data
@@ -35,7 +35,7 @@ const EXCEPTIONS: &[(&str, &str)] = &[
     ("banner.png", "the Victory-LSD setup window's own banner image (original artwork, not game content)"),
     (
     "crates/victory-formats/src/bcpack-tables.bin",
-    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
+    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23)",
 )];
 
 /// Signatures of formats that must never be committed.
@@ -87,8 +87,7 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
         eprintln!("POLICY: {v}");
     }
     bail!(
-        "{} asset-policy violation(s). Nothing from the game may be committed; \
-         see docs/asset-policy.md",
+        "{} asset-policy violation(s). Nothing from the game may be committed;",
         violations.len()
     )
 }

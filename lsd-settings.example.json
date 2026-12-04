@@ -7,7 +7,7 @@
   "logs_dir": "C:\\VIctoryLSD\\logs",
   "console_profile": "series-s",
   "vram_preset": "8gb_champ",
-  "vram_budget_mb": 7138,
+  "vram_limit_mb": "auto",
   "keep_loose_in_ram": false,
   "skip_bink": false,
   "aggressive_sampled_evict": false,

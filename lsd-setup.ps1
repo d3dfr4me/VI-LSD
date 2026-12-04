@@ -195,6 +195,8 @@ VICTORY_FRAME_INTERVAL_US=1000
 VICTORY_CAPTION_UPTIME=1
 
 # === VRAM Budget, Card Pools & Eviction ===
+# *_PERCENT values are shares of the VRAM limit: what Windows currently allows,
+# or VICTORY_VRAM_LIMIT_MB if set.
 # Do not retain freed title allocations
 VICTORY_KEEP_FREED=0
 # Title memory window granularity in KiB
@@ -397,7 +399,7 @@ function Load-Config {
         logs_dir                 = (Join-Path $env:LOCALAPPDATA "VIctoryLSD\logs")
         console_profile          = "series-s"
         vram_preset              = "8gb_champ"
-        vram_budget_mb           = 7138
+        vram_limit_mb            = "auto"
         keep_loose_in_ram        = $false
         skip_bink                = $false
         aggressive_sampled_evict = $false
@@ -492,6 +494,7 @@ $lblHigh           = $win.FindName("lblHigh")
 $lblLow            = $win.FindName("lblLow")
 $tbHigh            = $win.FindName("tbHigh")
 $tbLow             = $win.FindName("tbLow")
+$tbVramLimit       = $win.FindName("tbVramLimit")
 $chkAggEvict       = $win.FindName("chkAggEvict")
 $chkThreadOverride = $win.FindName("chkThreadOverride")
 $lblThinThreads    = $win.FindName("lblThinThreads")
@@ -559,6 +562,7 @@ $chkSkipBink.IsChecked      = [bool]$cfg.skip_bink
 $chkEvictOverride.IsChecked = [bool]$cfg.slot_evict_override
 $tbHigh.Text                = [string]$cfg.slot_evict_high_percent
 $tbLow.Text                 = [string]$cfg.slot_evict_low_percent
+$tbVramLimit.Text           = if ([string]$cfg.vram_limit_mb -match '^[1-9]\d*$') { [string]$cfg.vram_limit_mb } else { "<auto>" }
 $chkAggEvict.IsChecked      = [bool]$cfg.aggressive_sampled_evict
 $chkThreadOverride.IsChecked = (-not [bool]$cfg.auto_cpu_threads)
 $tbThinThreads.Text         = if ([bool]$cfg.auto_cpu_threads) { [string]$AutoThinDefault } else { [string]$cfg.thin_threads }
@@ -859,6 +863,9 @@ function Save-Settings {
     $highVal   = Parse-IntClamp $tbHigh.Text $defHigh 50 99
     $lowVal    = Parse-IntClamp $tbLow.Text  $defLow  40 98
     if ($lowVal -ge $highVal) { $lowVal = [Math]::Max(40, $highVal - 1) }
+    $vramNum = 0
+    $vramVal = if ([int]::TryParse($tbVramLimit.Text.Trim(), [ref]$vramNum) -and $vramNum -gt 0) { $vramNum } else { "auto" }
+    if ($vramVal -eq "auto") { $tbVramLimit.Text = "<auto>" }
 
     $autoThreads = (-not [bool]$chkThreadOverride.IsChecked)
     $thinVal     = if ($autoThreads) { $AutoThinDefault } else { Parse-IntClamp $tbThinThreads.Text $AutoThinDefault 1 32 }
@@ -876,7 +883,7 @@ function Save-Settings {
         logs_dir                 = (Join-Path $workDir "logs")
         console_profile          = if ($cbProfile.SelectedIndex -eq 1) { "series-x" } else { "series-s" }
         vram_preset              = $presetVal
-        vram_budget_mb           = if ($presetVal -eq "8gb_champ") { 7138 } else { 0 }
+        vram_limit_mb            = $vramVal
         keep_loose_in_ram        = [bool]$chkLooseRam.IsChecked
         skip_bink                = [bool]$chkSkipBink.IsChecked
         aggressive_sampled_evict = [bool]$chkAggEvict.IsChecked

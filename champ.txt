@@ -8,6 +8,8 @@ VICTORY_FRAME_INTERVAL_US=1000
 VICTORY_CAPTION_UPTIME=1
 
 # === VRAM Budget, Card Pools & Eviction ===
+# *_PERCENT values are shares of the VRAM limit: what Windows currently allows,
+# or VICTORY_VRAM_LIMIT_MB if set.
 # Do not retain freed title allocations
 VICTORY_KEEP_FREED=0
 # Title memory window granularity in KiB

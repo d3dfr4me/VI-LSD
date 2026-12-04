@@ -1,4 +1,4 @@
-//! What a recorded frame (`VICTORY_RECORD`, `docs/replay.md`) bound for one
+//! What a recorded frame (`VICTORY_RECORD`) bound for one
 //! pipeline, read from the capture's files alone: no device is made and
 //! nothing is run (`victory replay` hangs some cards).
 //!

@@ -286,36 +286,39 @@ fn resolve_card_limits(
 /// `<= 12 GiB` budgets, 4 MiB / 2048 MiB on 16 GB cards, 1 MiB / up to 8192 MiB
 /// on `>= 20 GiB` budgets), and explicit env vars always override.
 fn card_limits() -> (u64, u64) {
-    static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
-    *LIMITS.get_or_init(|| {
-        let env_mb = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
-        let vram_budget = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
-        let (mut min_bytes, max_bytes) = resolve_card_limits(
-            vram_budget,
-            env_mb("VICTORY_CARD_BUFFERS_MIN_MB"),
-            env_mb("VICTORY_CARD_BUFFERS_MB"),
-        );
-        // `VICTORY_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
-        // least size in KiB, so that it can go under 1 MiB: 64 is every title
-        // buffer. Copies under 1 MiB are nearly all there are and few bytes;
-        // in the PC's memory every load, store and atomic a shader does on
-        // them crosses the bus.
-        if let Some(kib) = std::env::var("VICTORY_CARD_BUFFERS_MIN_KB").ok().and_then(|v| v.trim().parse::<u64>().ok())
-            && kib > 0
-        {
-            min_bytes = kib << 10;
-        }
-        if card_all() {
-            min_bytes = 0;
-        }
+    // The switches: the least size in MiB, the most in MiB, the least in KiB.
+    static ASKED: std::sync::OnceLock<[Option<u64>; 3]> = std::sync::OnceLock::new();
+    let [min_mb, max_mb, min_kib] = *ASKED.get_or_init(|| {
+        ["VICTORY_CARD_BUFFERS_MIN_MB", "VICTORY_CARD_BUFFERS_MB", "VICTORY_CARD_BUFFERS_MIN_KB"]
+            .map(|name| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()))
+    });
+    // What is not set follows the budget as it is now: Windows moves it.
+    let vram_budget = crate::host::budget_lately();
+    let (mut min_bytes, max_bytes) = resolve_card_limits(vram_budget, min_mb, max_mb);
+    // `VICTORY_CARD_BUFFERS_MIN_KB` (after fxceless c36971b2) says the
+    // least size in KiB, so that it can go under 1 MiB: 64 is every title
+    // buffer. Copies under 1 MiB are nearly all there are and few bytes;
+    // in the PC's memory every load, store and atomic a shader does on
+    // them crosses the bus.
+    if let Some(kib) = min_kib
+        && kib > 0
+    {
+        min_bytes = kib << 10;
+    }
+    if card_all() {
+        min_bytes = 0;
+    }
+    // Said at first and at each change.
+    static SAID: AtomicU64 = AtomicU64::new(u64::MAX);
+    if SAID.swap(max_bytes, Ordering::Relaxed) != max_bytes {
         tracing::info!(
             vram_budget_mb = vram_budget.map(|b| b >> 20),
             card_buffers_min_kb = min_bytes >> 10,
             card_buffers_max_mb = max_bytes >> 20,
             "card buffer limits"
         );
-        (min_bytes, max_bytes)
-    })
+    }
+    (min_bytes, max_bytes)
 }
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
@@ -683,14 +686,16 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 ///
 /// Unset, it follows the card's budget ([`default_window_card_mb`]).
 fn window_card_most() -> u64 {
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MOST.get_or_init(|| {
-        let asked = std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        let budget = || crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget);
-        let mb = asked.unwrap_or_else(|| default_window_card_mb(budget()));
+    static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let asked = *ASKED
+        .get_or_init(|| std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()));
+    // Unset, it follows the budget as it is now.
+    let mb = asked.unwrap_or_else(|| default_window_card_mb(crate::host::budget_lately()));
+    static SAID: AtomicU64 = AtomicU64::new(u64::MAX);
+    if SAID.swap(mb, Ordering::Relaxed) != mb {
         tracing::info!(window_card_mb = mb, asked = asked.is_some(), "card room for windows");
-        mb << 20
-    })
+    }
+    mb << 20
 }
 
 /// The default of [`window_card_most`], in MiB, from the card's budget in

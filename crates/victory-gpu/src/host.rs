@@ -1024,20 +1024,42 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
-/// The most of the card's memory taken as this process's budget, in bytes, whatever the system
-/// gives (`VICTORY_VRAM_BUDGET_MB=<n>`, 2048 at least; not given: the system's budget). The
-/// texture queue's line, the card copies of title buffers and what is kept for render targets
-/// are all sized from the budget, so a smaller one leaves the rest of the card to other
-/// programs, and keeps a card with little memory from being filled to the point where the
-/// system moves its memory into the PC's.
-fn vram_budget_cap() -> Option<u64> {
-    static CAP: OnceLock<Option<u64>> = OnceLock::new();
-    *CAP.get_or_init(|| {
-        let mb = std::env::var("VICTORY_VRAM_BUDGET_MB").ok()?.trim().parse::<u64>().ok()?;
-        let mb = mb.max(2048);
-        tracing::info!(mb, "the card's memory: no more than this is taken as the budget (VICTORY_VRAM_BUDGET_MB)");
-        Some(mb << 20)
+/// The budget of the card's memory set by hand, in bytes
+/// (`VICTORY_VRAM_LIMIT_MB=<n>`). `None` (unset, `auto` or 0): the budget
+/// is the one Windows gives this process, as it is at each asking.
+fn vram_limit_override() -> Option<u64> {
+    static LIMIT: OnceLock<Option<u64>> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let limit = parse_vram_limit(std::env::var("VICTORY_VRAM_LIMIT_MB").ok().as_deref());
+        if let Some(bytes) = limit {
+            tracing::info!(mb = bytes >> 20, "the card's memory: this is the budget, whatever Windows gives (VICTORY_VRAM_LIMIT_MB)");
+        }
+        limit
     })
+}
+
+/// [`vram_limit_override`]'s reading of the switch's value, in bytes.
+fn parse_vram_limit(value: Option<&str>) -> Option<u64> {
+    let mb = value?.trim().parse::<u64>().ok().filter(|&mb| mb > 0)?;
+    Some(mb.saturating_mul(1 << 20))
+}
+
+/// The budget of the card's memory ([`Host::video_memory`]) as it was at
+/// most a second ago, in bytes, for limits sized from it that are asked
+/// for often; `None` while the system does not name it.
+pub(crate) fn budget_lately() -> Option<u64> {
+    use std::sync::atomic::AtomicU64;
+    static BUDGET: AtomicU64 = AtomicU64::new(0);
+    // The second of the last asking, counted from 1.
+    static AT: AtomicU64 = AtomicU64::new(0);
+    let second = now_ms() / 1000 + 1;
+    if AT.load(Ordering::Relaxed) != second
+        && let Some([budget, ..]) = host().and_then(|h| h.video_memory())
+    {
+        BUDGET.store(budget, Ordering::Relaxed);
+        AT.store(second, Ordering::Relaxed);
+    }
+    Some(BUDGET.load(Ordering::Relaxed)).filter(|&budget| budget > 0)
 }
 
 /// The host if it has been made (never makes it).
@@ -12340,8 +12362,9 @@ impl Host {
             );
             self.log_video_memory("right after that change");
         }
-        // (`VICTORY_VRAM_BUDGET_MB`: no more than that is taken as the budget)
-        let budget = vram_budget_cap().map_or(own.Budget, |cap| own.Budget.min(cap));
+        // Windows moves its budget while we run, so it is read at every
+        // asking; a limit set by hand takes its place.
+        let budget = vram_limit_override().unwrap_or(own.Budget);
         Some([budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
     }
 
@@ -13695,6 +13718,15 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(vram_keep_below(100 * gib, 90 * gib, 93 * gib).0, 600_000);
         assert_eq!(vram_keep_below(100 * gib, 92 * gib, 93 * gib), (5_000, 4 * gib));
         assert_eq!(vram_keep_below(100 * gib, 99 * gib, 93 * gib), (1_500, 11 * gib));
+    }
+
+    #[test]
+    fn a_vram_limit_is_a_number_of_mib_or_auto() {
+        use super::parse_vram_limit;
+        assert_eq!(parse_vram_limit(Some(" 7000 ")), Some(7000 << 20));
+        for auto in [None, Some(""), Some("auto"), Some("<auto>"), Some("0")] {
+            assert_eq!(parse_vram_limit(auto), None);
+        }
     }
 
     #[test]
