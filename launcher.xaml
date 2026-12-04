@@ -77,7 +77,7 @@
         <UniformGrid Columns="3" Margin="0,0,0,23"><RadioButton x:Name="rbUnder8" GroupName="Memory" Content="&lt; 8 GB" Style="{StaticResource Preset}"/><RadioButton x:Name="rb8Champ" GroupName="Memory" Content="8 GB" Style="{StaticResource Preset}"/><RadioButton x:Name="rbOver8" GroupName="Memory" Content="&gt; 8 GB" Style="{StaticResource Preset}"/></UniformGrid>
         <TextBlock Text="Shader optimization" Style="{StaticResource SectionLabel}"/>
         <ComboBox x:Name="cbOpt" Margin="0,0,0,18"><ComboBoxItem Content="63 - Balanced"/><ComboBoxItem Content="127 - Full optimize"/><ComboBoxItem Content="0 - Fastest compile"/></ComboBox>
-        <CheckBox x:Name="chkWarmUsed" Content="Used pipelines only" Style="{StaticResource Switch}" Margin="0,0,0,22" ToolTip="Compile only pipelines used in earlier runs. Turning this off compiles all known pipelines and takes longer."/>
+        <CheckBox x:Name="chkWarmUsed" Content="Previously used or most common only" Style="{StaticResource Switch}" Margin="0,0,0,22" ToolTip="Compile only pipelines used in your earlier runs or in the shipped most common list. Turning this off compiles all known pipelines and takes longer."/>
         <Button x:Name="btnWarm" Content="WARM SHADERS" Background="Transparent" BorderBrush="White" FontWeight="SemiBold" Height="42"/>
         <TextBlock x:Name="lblSetupNote" Foreground="#FFD873" TextWrapping="Wrap" FontSize="11" Margin="0,16,0,0"/>
        </StackPanel></Border>

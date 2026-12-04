@@ -21,6 +21,13 @@ const AT_ONCE: usize = 40;
 const LONGEST: Duration = Duration::from_secs(180);
 /// Same threshold runs use to mark slow pipelines.
 const SLOW_MS: f64 = 1000.0;
+/// Pipeline keys most runs draw with, shipped with the build. `--used` adds
+/// them to the local lists, which are left as they are. Hashes only.
+const COMMON: &str = include_str!("../../../common-pipelines.txt");
+
+fn common() -> impl Iterator<Item = &'static str> {
+    COMMON.lines().map(str::trim).filter(|l| !l.is_empty())
+}
 
 pub struct WarmOptions {
     pub paths: Vec<PathBuf>,
@@ -144,11 +151,13 @@ pub fn run(opts: WarmOptions) -> Result<()> {
         .filter(|k| !k.is_empty())
         .collect();
 
+    let shipped: HashSet<&str> = common().collect();
+
     // Prioritize pipelines earlier runs drew with (`early`), then `slow`, then the rest.
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            let wanted = !opts.used || early.contains(key) || slow.contains(key);
+            let wanted = !opts.used || early.contains(key) || slow.contains(key) || shipped.contains(key);
             (opts.again || !done.contains(key)) && !bad.contains(key) && wanted
         })
         .collect();
@@ -158,10 +167,11 @@ pub fn run(opts: WarmOptions) -> Result<()> {
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = opts.jobs.unwrap_or(cores * 2 / 3).max(1);
     println!(
-        "{} pipelines known ({} early, {} slow), {} warmed before ({fingerprint}, on {card}), {} bad; {} to warm, {jobs} processes",
+        "{} pipelines known ({} early, {} slow, {} common listed), {} warmed before ({fingerprint}, on {card}), {} bad; {} to warm, {jobs} processes",
         keys.len(),
         early.len(),
         slow.len(),
+        shipped.len(),
         done.len(),
         bad.len(),
         all.len()
@@ -227,21 +237,27 @@ pub fn run(opts: WarmOptions) -> Result<()> {
     }
 
     // Step 4: Always populate & save `host-pipelines.bin` and write `profile.txt`.
-    into_library(&layout, opts.jobs)?;
+    into_library(&layout, opts.jobs, opts.used)?;
     cache::write_profile(&layout.warm_profile_file(), &victory_shader::emit::ShaderProfile::current());
     Ok(())
 }
 
-/// Populates `host-pipelines.bin` with all early + slow pipelines (excluding bad)
+/// Populates `host-pipelines.bin` with all early + slow pipelines, and with
+/// `used` the common ones too (excluding bad),
 /// so the next game launch loads them immediately without compiling.
-fn into_library(layout: &CacheLayout, jobs: Option<usize>) -> Result<()> {
+fn into_library(layout: &CacheLayout, jobs: Option<usize>, used: bool) -> Result<()> {
     let dir = &layout.pipelines;
     let _ = cache::init(&layout.root, true);
     let keys = known::keys(dir);
     let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
     let (bad, early, slow) = (read(layout.warm_bad_file()), read(layout.early_file()), read(layout.slow_file()));
     let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
-    let early: HashSet<&str> = early.lines().filter(|l| !l.is_empty()).collect();
+    let mut early: HashSet<&str> = early.lines().filter(|l| !l.is_empty()).collect();
+    if used {
+        for key in common() {
+            early.insert(key);
+        }
+    }
     let slow: HashSet<&str> = slow
         .lines()
         .filter_map(|l| l.split(' ').next())
@@ -258,7 +274,7 @@ fn into_library(layout: &CacheLayout, jobs: Option<usize>) -> Result<()> {
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()) * 2 / 3)
         .max(1);
     println!(
-        "into the pipeline library: {} pipelines (early + slow), {threads} threads",
+        "into the pipeline library: {} pipelines, {threads} threads",
         all.len()
     );
     let began = Instant::now();

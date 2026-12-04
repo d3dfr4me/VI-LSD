@@ -385,16 +385,10 @@ if ($WarmOnly) {
     if ($cfg.warm_used_only) {
         $warmArgs += "--used"
         if ($cacheDir) {
-            $pipeDir   = Join-Path $cacheDir "pipelines"
-            $earlyPath = Join-Path $pipeDir "early-pipelines.txt"
-            $slowPath  = Join-Path $pipeDir "slow-pipelines.txt"
-            $usedCount = 0
-            if (Test-Path $earlyPath) { $usedCount += (Get-Content -Path $earlyPath -ErrorAction SilentlyContinue | Where-Object { $_.Trim() -ne "" }).Count }
-            if (Test-Path $slowPath)  { $usedCount += (Get-Content -Path $slowPath  -ErrorAction SilentlyContinue | Where-Object { $_.Trim() -ne "" }).Count }
-            if ($usedCount -lt 20) {
-                Write-Host "Note: Only $usedCount used pipeline(s) recorded in '$pipeDir' so far." -ForegroundColor Yellow
-                Write-Host "      With --used enabled, warm only prepares shaders earlier game runs used." -ForegroundColor Yellow
-                Write-Host "      Play the game for a few minutes first, then run Warm Shaders again (or uncheck --used to warm all known pipelines)." -ForegroundColor Yellow
+            $knownPath = Join-Path $cacheDir "pipelines\known-pipelines.bin"
+            if (-not (Test-Path $knownPath)) {
+                Write-Host "Note: no pipelines recorded yet ('$knownPath' is missing)." -ForegroundColor Yellow
+                Write-Host "      Run the game once first, then run Warm Shaders again." -ForegroundColor Yellow
             }
         }
     }

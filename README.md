@@ -58,8 +58,8 @@ The game follows the VRAM budget Windows gives its process and grows or shrinks 
 
 1. **Clone:**
    ```powershell
-   git clone https://github.com/d3dfr4me/Victory-LSD.git
-   cd Victory-LSD
+   git clone https://github.com/d3dfr4me/VI-LSD.git
+   cd VI-LSD
    ```
 
 2. **Configure:** run `LSD-Setup.cmd` to set your game path, VRAM preset, eviction percentages, Max VRAM and shader warming. It writes `lsd-settings.json` (git-ignored). The build reads it, so do this first.
@@ -71,6 +71,8 @@ The game follows the VRAM budget Windows gives its process and grows or shrinks 
    > `Play-VIctory.cmd` and `PLAY_FRAMEGEN.cmd` are leftover upstream launchers with their own defaults. For the tuned Victory-LSD setup, use `LSD-Setup.cmd` / `LSD-Play.cmd`.
 
    To export the exact `--champ` environment: `python lsd-bench.py --champ --print-env`
+
+4. **Warm shaders:** after the game has run once, close it and press **Warm Shaders** in `LSD-Setup.cmd`. With **Previously used or most common only** checked (the default), it compiles the pipelines your own runs used plus those listed in [`common-pipelines.txt`](common-pipelines.txt). Unchecking it compiles every known pipeline and takes much longer. The list is built into the program, so rebuild after pulling an update to it.
 
 > [!WARNING]
 > The codebase contains many experimental and diagnostic `VICTORY_LSD_*` flags (probes, X-Ray instrumentation, rejected experiments) that are intentionally OFF in `--champ` and can cause glitches, stutter or crashes.

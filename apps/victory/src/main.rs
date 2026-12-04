@@ -278,7 +278,8 @@ enum Command {
         /// pipelines (skipped with `--used`).
         paths: Vec<PathBuf>,
         /// Only warm pipelines earlier runs drew/dispatched with
-        /// (`early-pipelines.txt` + `slow-pipelines.txt`).
+        /// (`early-pipelines.txt` + `slow-pipelines.txt`) or in the shipped
+        /// most common list (`common-pipelines.txt`).
         #[arg(long)]
         used: bool,
         /// Enable the extra wide-load shader optimization pass
@@ -306,7 +307,7 @@ enum Command {
         /// Threads and processes for each step (default: `VICTORY_PRELOAD_JOBS`).
         #[arg(long)]
         jobs: Option<usize>,
-        /// Only warm pipelines earlier runs drew/dispatched with.
+        /// Only warm previously used or most common pipelines.
         #[arg(long)]
         used: bool,
         /// Enable the extra wide-load shader optimization pass (`VICTORY_SHADER_OPT=127`).
