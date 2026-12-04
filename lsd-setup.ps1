@@ -402,6 +402,8 @@ function Load-Config {
         vram_limit_mb            = "auto"
         keep_loose_in_ram        = $false
         skip_bink                = $false
+        xray_basic               = $false
+        xray_advanced            = $false
         aggressive_sampled_evict = $false
         slot_evict_override      = $false
         slot_evict_high_percent  = 98
@@ -489,6 +491,8 @@ $rb8Champ          = $win.FindName("rb8Champ")
 $rbOver8           = $win.FindName("rbOver8")
 $chkLooseRam       = $win.FindName("chkLooseRam")
 $chkSkipBink       = $win.FindName("chkSkipBink")
+$chkXray           = $win.FindName("chkXray")
+$chkXrayFull       = $win.FindName("chkXrayFull")
 $chkEvictOverride  = $win.FindName("chkEvictOverride")
 $lblHigh           = $win.FindName("lblHigh")
 $lblLow            = $win.FindName("lblLow")
@@ -559,6 +563,8 @@ $cbProfile.SelectedIndex = if ($cfg.console_profile -eq "series-x") { 1 } else {
 
 $chkLooseRam.IsChecked      = [bool]$cfg.keep_loose_in_ram
 $chkSkipBink.IsChecked      = [bool]$cfg.skip_bink
+$chkXray.IsChecked          = [bool]$cfg.xray_basic
+$chkXrayFull.IsChecked      = [bool]$cfg.xray_advanced
 $chkEvictOverride.IsChecked = [bool]$cfg.slot_evict_override
 $tbHigh.Text                = [string]$cfg.slot_evict_high_percent
 $tbLow.Text                 = [string]$cfg.slot_evict_low_percent
@@ -886,6 +892,8 @@ function Save-Settings {
         vram_limit_mb            = $vramVal
         keep_loose_in_ram        = [bool]$chkLooseRam.IsChecked
         skip_bink                = [bool]$chkSkipBink.IsChecked
+        xray_basic               = [bool]$chkXray.IsChecked
+        xray_advanced            = [bool]$chkXrayFull.IsChecked
         aggressive_sampled_evict = [bool]$chkAggEvict.IsChecked
         slot_evict_override      = [bool]$chkEvictOverride.IsChecked
         slot_evict_high_percent  = $highVal

@@ -359,6 +359,22 @@ if ($logLevel -in @("error","warn","info","debug","trace") -and -not $launchEnvO
     if ($logLevel -in @("debug","trace")) { Write-Host "Note: debug/trace output only exists in builds compiled with the 'diagnostics' feature; release builds cap at info." }
 }
 
+# Developer Tools X-Ray switches (game runs only). Explicit launch flags still win.
+if (-not $WarmOnly -and ($cfg.xray_basic -or $cfg.xray_advanced)) {
+    $xrayMap = [ordered]@{ "VICTORY_LSD_XRAY" = "1" }
+    if ($cfg.xray_advanced) {
+        # 2 = basic plus guest call stacks
+        $xrayMap["VICTORY_LSD_XRAY"] = "2"
+        foreach ($xk in "VICTORY_LSD_GPU_XRAY", "VICTORY_LSD_RAM_XRAY", "VICTORY_LSD_STALL_XRAY", "VICTORY_LSD_BARRIER_XRAY") { $xrayMap[$xk] = "1" }
+    }
+    foreach ($xk in $xrayMap.Keys) {
+        if (-not $launchEnvOverrides.Contains($xk)) { $envMap[$xk] = $xrayMap[$xk] }
+    }
+    # The results are info-level log lines
+    if ($envMap["VICTORY_LOG"] -in @("error","warn") -and -not $launchEnvOverrides.Contains("VICTORY_LOG")) { $envMap.Remove("VICTORY_LOG") }
+    if ($logLevel -in @("error","warn")) { $logLevel = "default" }
+}
+
 # Write play/warm logs to <logs_dir>\play\ (subfolder so A/B benchmark view ignores them) and keep newest 20
 $logFilePath = ""
 if ($logsDir -and -not $launchEnvOverrides.Contains("VICTORY_LOG_FILE")) {

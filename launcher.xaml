@@ -126,7 +126,12 @@
 
                 
                 <Border DockPanel.Dock="Top" Background="#191919" BorderBrush="#333333" BorderThickness="1" CornerRadius="3" Padding="6,3" Margin="0,0,0,5">
-                    <CheckBox x:Name="chkSkipBink" Content="Skip Bink videos (skips some cutscene stuff + TV videos)" />
+                    <StackPanel>
+                        <CheckBox x:Name="chkSkipBink" Content="Skip Bink videos (skips some cutscene stuff + TV videos)" />
+                        <CheckBox x:Name="chkXray" Content="X-Ray (basic): streaming, texture refresh and copy-back stats" ToolTip="VICTORY_LSD_XRAY=1. Applies to PLAY; results are written to the play log." />
+                        <CheckBox x:Name="chkXrayFull" Content="Advanced X-Ray: full CPU, GPU, RAM and VRAM profiling" ToolTip="Includes the basic X-Ray, adds call stacks and the GPU, RAM/VRAM, stall and barrier X-Rays (VICTORY_LSD_XRAY=2 and friends). Costs performance. Applies to PLAY; results are written to the play log." />
+                        <TextBlock Text="X-Ray reduces performance slightly. Only use it to generate debug logs for a GitHub issue." Foreground="#E4B26A" TextWrapping="Wrap" Margin="0,2,0,3" />
+                    </StackPanel>
                 </Border>
 
                 

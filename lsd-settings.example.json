@@ -10,6 +10,8 @@
   "vram_limit_mb": "auto",
   "keep_loose_in_ram": false,
   "skip_bink": false,
+  "xray_basic": false,
+  "xray_advanced": false,
   "aggressive_sampled_evict": false,
   "slot_evict_override": false,
   "slot_evict_high_percent": 98,
