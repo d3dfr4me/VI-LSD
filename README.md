@@ -1,7 +1,7 @@
 # Victory-LSD (Low Spec Demon)
 
 > [!WARNING]
-> **Mangled screen on start?** Try restarting. If it keeps happening, [open an issue](https://github.com/d3dfr4me/VI-LSD/issues) with your specs (GPU, VRAM, CPU, RAM, Windows version and driver version).
+> **Mangled screen on start?** Try restarting. If it keeps happening, [open an issue](https://github.com/d3dfr4me/VI-LSD/issues) with your specs (GPU, VRAM, CPU, RAM, Windows version).
 >
 > This repo is meant to run on **NVIDIA GPUs**, but its aggressive optimizations might break things on untested hardware.
 
