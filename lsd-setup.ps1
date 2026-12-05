@@ -588,6 +588,7 @@ $cbDstoragePrio.SelectedIndex = switch ([int]$cfg.dstorage_priority) {
     0 { 1 }
     1 { 2 }
     2 { 3 }
+    15 { 4 }
     default { 0 }
 }
 $chkDlssFramegen.IsChecked  = [bool]$cfg.dlss_framegen
@@ -704,7 +705,7 @@ function Sync-LaunchFlagsFromUi {
         default { $kept.Add("VICTORY_HELPER_PRIORITY=2"); $kept.Add("VICTORY_LSD_SUBMIT_PRIO=0") }
     }
 
-    $dsPrio = switch ($cbDstoragePrio.SelectedIndex) { 1 { 0 } 2 { 1 } 3 { 2 } default { -1 } }
+    $dsPrio = switch ($cbDstoragePrio.SelectedIndex) { 1 { 0 } 2 { 1 } 3 { 2 } 4 { 15 } default { -1 } }
     if ($dsPrio -ne -1) { $kept.Add("VICTORY_DSTORAGE_PRIORITY=$dsPrio") }
 
     if ([bool]$chkDlssFramegen.IsChecked) {
@@ -878,7 +879,7 @@ function Save-Settings {
     $mapVal      = if ($autoThreads) { $AutoMapDefault  } else { Parse-IntClamp $tbMapThreads.Text  $AutoMapDefault  1 8  }
     $dsWorkVal   = if ($autoThreads) { 0 }                else { Parse-IntClamp $tbDsWorkers.Text   0                0 32 }
     $prioKey     = switch ([int][Math]::Round($slThreadPrio.Value)) { 0 { "normal" } 1 { "above_normal" } 3 { "time_critical" } default { "highest" } }
-    $dsPrioVal   = switch ($cbDstoragePrio.SelectedIndex) { 1 { 0 } 2 { 1 } 3 { 2 } default { -1 } }
+    $dsPrioVal   = switch ($cbDstoragePrio.SelectedIndex) { 1 { 0 } 2 { 1 } 3 { 2 } 4 { 15 } default { -1 } }
 
     $out = [ordered]@{
         game_exe                 = $tbGame.Text.Trim()

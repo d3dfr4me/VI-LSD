@@ -138,8 +138,8 @@ $envMap = @{
     "VICTORY_LSD_STAGING_DECOMMIT"            = "1"
     "VICTORY_LSD_STAGING_TRIM"                = "1"
     "VICTORY_LSD_LAZY_LIST_HOST"              = "1"
-    "VICTORY_LSD_IDLE_LIST_CAP"               = "64"
-    "VICTORY_LSD_PRELUDE_CAP"                 = "32"
+    "VICTORY_LSD_IDLE_LIST_CAP"               = "256"
+    "VICTORY_LSD_PRELUDE_CAP"                 = "192"
     "VICTORY_LSD_SEND_SPARE_MB"               = "64"
     "VICTORY_LSD_RING_HOOK"                   = "1"
     "VICTORY_LSD_FRAME_HEAP"                  = "1"
@@ -258,8 +258,8 @@ switch ($prioSetting) {
     default         { $envMap["VICTORY_HELPER_PRIORITY"] = "2";  $envMap["VICTORY_LSD_SUBMIT_PRIO"] = "0" }
 }
 
-# DirectStorage world-streaming worker priority (-2..2; default -1)
-$dsPrio = if ($null -ne $cfg.PSObject.Properties["dstorage_priority"]) { [Math]::Min(2, [Math]::Max(-2, [int]$cfg.dstorage_priority)) } else { -1 }
+# DirectStorage world-streaming worker priority (-2..2, or 15: time critical; default -1)
+$dsPrio = if ($null -ne $cfg.PSObject.Properties["dstorage_priority"]) { $(if ([int]$cfg.dstorage_priority -eq 15) { 15 } else { [Math]::Min(2, [Math]::Max(-2, [int]$cfg.dstorage_priority)) }) } else { -1 }
 $envMap["VICTORY_DSTORAGE_PRIORITY"] = [string]$dsPrio
 
 # DLSS Frame Generation launch flag (ready at launch; pick 2X/3X/4X/etc. in-game via F1 menu)
@@ -337,6 +337,10 @@ if ($rawLaunchFlags) {
         }
     }
 }
+# The launcher settings behind the flags, for the log (paths left out)
+$envMap["VICTORY_LSD_SETTINGS"] = ($cfg.PSObject.Properties |
+    Where-Object { $_.Name -notmatch '(_dir|_exe)$' } |
+    ForEach-Object { "$($_.Name)=$($_.Value)" }) -join "; "
 foreach ($ek in $launchEnvOverrides.Keys) {
     $ev = $launchEnvOverrides[$ek]
     if ($ev -eq "") {

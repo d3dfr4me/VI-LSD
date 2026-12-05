@@ -630,7 +630,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         // As many workers as processors (`VICTORY_DSTORAGE_WORKERS=<n>`: that many), below
-        // normal priority (`VICTORY_DSTORAGE_PRIORITY=<-2..2>`, 0: normal, as before
+        // normal priority (`VICTORY_DSTORAGE_PRIORITY=<-2..2>`, or 15: time critical; 0: normal, as before
         // 2026-11-27). While a scene streams in, all of them unpack at once: in a crowded
         // cutscene (timeline tl5, 176 s into a new game, 62 ms a frame) 16 workers ran 10 ms
         // a frame each beside 8 listing threads of 20 ms, and the threads a frame waits for
@@ -643,7 +643,7 @@ fn scheduler() -> Option<&'static Scheduler> {
             Some(n) if n > 0 => n as usize,
             _ => std::thread::available_parallelism().map_or(4, |n| n.get()),
         };
-        let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| p.clamp(-2, 2));
+        let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| if p == 15 { 15 } else { p.clamp(-2, 2) });
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -1466,48 +1466,19 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
-/// nothing says that is required.
+/// nothing says that is required. libdeflate, which takes a whole stream and
+/// a whole destination, as a request is: about 1.45x zlib-rs on sampled
+/// chunks of the title's (i7-class laptop, 2026-12-05).
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
-        static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
-            std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
+        static INFLATE: std::cell::RefCell<libdeflater::Decompressor> =
+            std::cell::RefCell::new(libdeflater::Decompressor::new());
     }
     INFLATE.with_borrow_mut(|state| {
-        state.reset(true);
-        // `Inflate::decompress` cannot distinguish a valid empty stream from
-        // an insufficient buffer when `avail_out == 0`, so use a 1-byte scratch
-        // destination and verify `written <= out_len` afterward.
-        let out_len = out.len();
-        let mut scratch = [0u8; 1];
-        let dest = if out_len == 0 { &mut scratch[..] } else { out };
-        let (mut in_pos, mut out_pos) = (0usize, 0usize);
-        let status = loop {
-            match state.decompress(
-                &source[in_pos..],
-                &mut dest[out_pos..],
-                zlib_rs::InflateFlush::NoFlush,
-            ) {
-                Ok(zlib_rs::Status::StreamEnd) => break Ok(zlib_rs::Status::StreamEnd),
-                Ok(zlib_rs::Status::Ok) => {
-                    let next_in = state.total_in() as usize;
-                    let next_out = state.total_out() as usize;
-                    if next_in == in_pos && next_out == out_pos {
-                        break Ok(zlib_rs::Status::BufError);
-                    }
-                    in_pos = next_in;
-                    out_pos = next_out;
-                }
-                other => break other,
-            }
-        };
-        let written = state.total_out() as usize;
-        match status {
-            Ok(zlib_rs::Status::StreamEnd) if written <= out_len => Ok(written),
-            other => {
-                tracing::debug!(?other, "dstorage: zlib stream");
-                Err(INVALID_DATA)
-            }
-        }
+        state.zlib_decompress(source, out).map_err(|error| {
+            tracing::debug!(?error, "dstorage: zlib stream");
+            INVALID_DATA
+        })
     })
 }
 

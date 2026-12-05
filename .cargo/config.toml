@@ -1,2 +1,7 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# libdeflate (libdeflate-sys) includes C11 atomics, which MSVC's compiler
+# only takes with these.
+[env]
+CFLAGS_x86_64_pc_windows_msvc = "/std:c11 /experimental:c11atomics"

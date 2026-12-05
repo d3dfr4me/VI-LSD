@@ -2061,6 +2061,18 @@ impl HostHeap {
             victory_shader::emit::view_heap_limit()
         };
         let raw = if sampler { 0 } else { victory_shader::emit::raw_views() };
+        // DO NOT ENABLE `VICTORY_LSD_INDIRECTION` (reviewed 2026-12-05, code reading
+        // plus old logs). Leave it off; it is not the fix for view-creation cost.
+        // - Pool hits are keyed on record words and skip `view_at`; `forget` does
+        //   not reach the pool, so views can go stale.
+        // - `alloc_virtual` wraps, and pool slots are evicted, with no GPU fence.
+        // - `ind_made` is never cleared (holds resource references).
+        // - Buffer views below 4 GB are saved in `views.made`, which the
+        //   indirection path never reads: re-created per table, and not counted.
+        // - CBVs are still created per use.
+        // - It changes every shader, so the warmed pipeline library is rebuilt.
+        // It has no fair speed comparison on this build: these are risks, not
+        // measured failures.
         let use_indirection = !sampler && null > 1 && raw == 0 && victory_shader::emit::indirection_on();
         let extra = if sampler {
             0
@@ -4314,6 +4326,11 @@ impl HostHeap {
                 let mut cnt_tcache = 0u64;
                 let mut cnt_made_hit = 0u64;
                 let mut cnt_made_new = 0u64;
+                let mut cnt_new_tex = 0u64;
+                let mut cnt_seen_tex = 0u64;
+                let mut cnt_seen_buf = 0u64;
+                let mut ns_view_at = 0u64;
+                let mut ns_buf_copy = 0u64;
                 let mut cnt_cbv = 0u64;
                 const CBV_SENTINEL: [u32; 3] = [u32::MAX; 3];
                 let way = slot_key & (ListViews::TABLE_WAYS - 1);
@@ -4387,7 +4404,14 @@ impl HostHeap {
                                 out[ku] = Some((words, listed));
                                 post_mask |= 1u64 << k;
                             }
-                        } else if let Some(view) = super::view_at(words[1], words[2]) {
+                        } else if let Some(view) = {
+                            let tv = xray.then(std::time::Instant::now);
+                            let view = super::view_at(words[1], words[2]);
+                            if let Some(t) = tv {
+                                ns_view_at += t.elapsed().as_nanos() as u64;
+                            }
+                            view
+                        } {
                             let cbv_raw = victory_shader::emit::cbv_as_raw();
                             if let View::Constant(address, size) = view
                                 && !cbv_raw
@@ -4407,7 +4431,17 @@ impl HostHeap {
                                         cnt_made_new += 1;
                                         let stride_word = view_stride_word(&view);
                                         let texture = is_texture_view(&view);
+                                        if xray {
+                                            let seen = views.seen.note(frame, words);
+                                            cnt_new_tex += u64::from(texture);
+                                            cnt_seen_tex += u64::from(texture && seen);
+                                            cnt_seen_buf += u64::from(!texture && seen);
+                                        }
+                                        let tb = xray.then(std::time::Instant::now);
                                         let buf_copy = if !texture { buffer_copy(&view) } else { None };
+                                        if let Some(t) = tb {
+                                            ns_buf_copy += t.elapsed().as_nanos() as u64;
+                                        }
                                         let listed = Listed {
                                             kind: crate::draw::view_kind(&view),
                                             texture,
@@ -4599,6 +4633,11 @@ impl HostHeap {
                     if m > 0 {
                         BATCH_STATS[12].fetch_add(1, Relaxed);
                     }
+                    BATCH_STATS[13].fetch_add(cnt_new_tex, Relaxed);
+                    BATCH_STATS[14].fetch_add(cnt_seen_tex, Relaxed);
+                    BATCH_STATS[15].fetch_add(cnt_seen_buf, Relaxed);
+                    BATCH_STATS[16].fetch_add(ns_view_at, Relaxed);
+                    BATCH_STATS[17].fetch_add(ns_buf_copy, Relaxed);
                 }
                 return;
             }
@@ -8578,8 +8617,15 @@ static IND_STATS: [std::sync::atomic::AtomicU64; 7] = [
 static IND_STATS_LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// `[0]=calls, [1]=lookup_ns, [2]=make_ns, [3]=cbv_ns, [4]=copy_cpu_ns, [5]=copy_gpu_ns, [6]=strides_ns,`
-/// `[7]=tcache_hit, [8]=made_hit, [9]=made_new, [10]=cbv_cnt, [11]=made_clears, [12]=copy_cpu_calls`
-static BATCH_STATS: [std::sync::atomic::AtomicU64; 13] = [
+/// `[7]=tcache_hit, [8]=made_hit, [9]=made_new, [10]=cbv_cnt, [11]=made_clears, [12]=copy_cpu_calls,`
+/// `[13]=new_tex, [14]=new_tex_seen, [15]=new_buf_seen` (`seen`: [`SeenWords`]),
+/// `[16]=view_at_ns, [17]=buffer_copy_ns`
+static BATCH_STATS: [std::sync::atomic::AtomicU64; 18] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
@@ -8604,10 +8650,10 @@ fn maybe_log_batch_stats() {
         return;
     }
     if BATCH_STATS_LAST_MS.compare_exchange(prev, now, Relaxed, Relaxed).is_ok() && prev != 0 {
-        let s: [u64; 13] = std::array::from_fn(|i| BATCH_STATS[i].swap(0, Relaxed));
+        let s: [u64; 18] = std::array::from_fn(|i| BATCH_STATS[i].swap(0, Relaxed));
         tracing::info!(
             target: "victory_gpu::host",
-            "[LSD-BATCH-15S] calls={} lookup={:.1}ms make={:.1}ms(n={}) cbv={:.1}ms(n={}) copy_cpu={:.1}ms(c={}) copy_gpu={:.1}ms strides={:.1}ms | tcache_hit={} made_hit={} clears={}",
+            "[LSD-BATCH-15S] calls={} lookup={:.1}ms make={:.1}ms(n={}) cbv={:.1}ms(n={}) copy_cpu={:.1}ms(c={}) copy_gpu={:.1}ms strides={:.1}ms | tcache_hit={} made_hit={} clears={} | new_tex={}(seen={}) new_buf={}(seen={}) | view_at={:.1}ms buffer_copy={:.1}ms",
             s[0],
             s[1] as f64 / 1e6,
             s[2] as f64 / 1e6,
@@ -8621,6 +8667,12 @@ fn maybe_log_batch_stats() {
             s[7],
             s[8],
             s[11],
+            s[13],
+            s[14],
+            s[9].saturating_sub(s[13]),
+            s[15],
+            s[16] as f64 / 1e6,
+            s[17] as f64 / 1e6,
         );
     }
 }
@@ -8782,8 +8834,33 @@ impl CachedCbv {
     }
 }
 
+/// The records a thread made views from in its current frame and the one it
+/// worked on before, to count how many of a frame's creations a cache kept
+/// across frames could have answered (X-Ray only). An upper bound: the same
+/// words may by now name another resource.
+#[derive(Default)]
+struct SeenWords {
+    frame: u64,
+    now: std::collections::HashSet<[u32; 3], std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    before: std::collections::HashSet<[u32; 3], std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+}
+
+impl SeenWords {
+    /// Notes `words` for `frame`; whether the frame before made them too.
+    fn note(&mut self, frame: u64, words: [u32; 3]) -> bool {
+        if self.frame != frame {
+            self.frame = frame;
+            std::mem::swap(&mut self.now, &mut self.before);
+            self.now.clear();
+        }
+        self.now.insert(words);
+        self.before.contains(&words)
+    }
+}
+
 struct ListViews {
     frame: u64,
+    seen: SeenWords,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
@@ -8831,6 +8908,7 @@ impl ListViews {
                 (0..Self::TABLE_WAYS).map(|_| StagedTable::default()).collect();
             Some(ListViews {
                 frame: u64::MAX,
+                seen: Default::default(),
                 heap,
                 step,
                 start,

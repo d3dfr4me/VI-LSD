@@ -26,6 +26,12 @@ pub fn init(default_level: &str) {
         .ok()
         .and_then(|v| EnvFilter::try_new(v).ok())
         .unwrap_or_else(|| EnvFilter::new(default_level));
+    // What the start was made with (`victory_gpu::sysinfo`) is logged
+    // whatever the filter asks for.
+    let filter = match "victory_sysinfo=info".parse() {
+        Ok(always) => filter.add_directive(always),
+        Err(_) => filter,
+    };
     // (Opened again right after it was made: a virus scanner may hold a new
     // file for a moment, so a refusal is tried again a few times.)
     let open = |path: &std::ffi::OsString| {

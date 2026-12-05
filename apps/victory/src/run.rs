@@ -119,6 +119,7 @@ pub fn run(
     }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
+    victory_hle::sysinfo::log(env!("CARGO_PKG_VERSION"), option_env!("VICTORY_BUILD_COMMIT"));
     let cfg = victory_core::Config::load()?;
     // DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`): Streamline
     // is loaded before anything of the title or the host GPU, and fails soft;

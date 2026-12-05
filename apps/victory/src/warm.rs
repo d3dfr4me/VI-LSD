@@ -135,6 +135,8 @@ fn apply_profile_env(layout: &CacheLayout, wide_opt: bool) -> usize {
 }
 
 pub fn run(opts: WarmOptions) -> Result<()> {
+    #[cfg(windows)]
+    victory_hle::sysinfo::log(env!("CARGO_PKG_VERSION"), option_env!("VICTORY_BUILD_COMMIT"));
     let cfg = victory_core::Config::load()?;
     let layout = CacheLayout::from_root(&cfg.cache_dir);
     layout

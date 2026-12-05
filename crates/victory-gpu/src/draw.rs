@@ -515,23 +515,59 @@ struct DirectCacheEntry {
 }
 
 struct DirectCache {
-    entries: Box<[DirectCacheEntry; DIRECT_CACHE_SIZE]>,
+    /// Made at the first entry noted: a list's state is replaced by a new one
+    /// at every submission (`crate::list::detach`), and 150 KB made, filled
+    /// and freed each time, some 200 times a frame, was a large part of the
+    /// submitting thread's work of taking the lists.
+    entries: Option<Box<[DirectCacheEntry; DIRECT_CACHE_SIZE]>>,
     generation: u64,
+}
+
+/// Entry arrays of states that are gone, for the next ones. Their entries
+/// stay: no cache is given a generation another one had.
+static DIRECT_SPARE: std::sync::Mutex<Vec<Box<[DirectCacheEntry; DIRECT_CACHE_SIZE]>>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// A generation no entry has yet.
+fn direct_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Default for DirectCache {
     fn default() -> Self {
-        Self {
-            entries: Box::new([DirectCacheEntry::default(); DIRECT_CACHE_SIZE]),
-            generation: 1,
-        }
+        Self { entries: None, generation: direct_generation() }
     }
 }
 
 impl DirectCache {
     #[inline]
     fn clear(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
+        self.generation = direct_generation();
+    }
+
+    #[inline]
+    fn get(&self, at: usize) -> DirectCacheEntry {
+        self.entries.as_ref().map_or_else(DirectCacheEntry::default, |e| e[at])
+    }
+
+    #[inline]
+    fn set(&mut self, at: usize, entry: DirectCacheEntry) {
+        self.entries.get_or_insert_with(|| {
+            let spare = DIRECT_SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            spare.unwrap_or_else(|| Box::new([DirectCacheEntry::default(); DIRECT_CACHE_SIZE]))
+        })[at] = entry;
+    }
+}
+
+impl Drop for DirectCache {
+    fn drop(&mut self) {
+        if let Some(entries) = self.entries.take() {
+            let mut spare = DIRECT_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            if spare.len() < 512 {
+                spare.push(entries);
+            }
+        }
     }
 }
 
@@ -5040,7 +5076,7 @@ impl State {
                 let tested = TESTED_DEPTH.get();
                 let idx = ((handle >> 5) as usize) & (DIRECT_CACHE_SIZE - 1);
                 let dc_gen = self.direct_cache.generation;
-                let entry = self.direct_cache.entries[idx];
+                let entry = self.direct_cache.get(idx);
                 if entry.generation == dc_gen
                     && entry.rid == rid
                     && entry.handle == handle
@@ -5083,7 +5119,7 @@ impl State {
                 host.slot_tabled(index);
                 if cacheable && cache_words != [0u32; 3] {
                     let dc_gen = self.direct_cache.generation;
-                    self.direct_cache.entries[cache_slot] = DirectCacheEntry {
+                    self.direct_cache.set(cache_slot, DirectCacheEntry {
                         handle,
                         words: cache_words,
                         epoch: list.epoch(),
@@ -5093,7 +5129,7 @@ impl State {
                         depth_hit: false,
                         static_tex: false,
                         buf_srv: true,
-                    };
+                    });
                 }
                 return;
             }
@@ -5129,7 +5165,7 @@ impl State {
                     let is_tex = crate::descriptor::host::is_texture_view(&view);
                     let static_tex = is_tex && crate::descriptor::host::is_static_tex(&view);
                     let buf_srv = !is_tex;
-                    self.direct_cache.entries[cache_slot] = DirectCacheEntry {
+                    self.direct_cache.set(cache_slot, DirectCacheEntry {
                         handle,
                         words: cache_words,
                         epoch: if static_tex {
@@ -5145,7 +5181,7 @@ impl State {
                         depth_hit,
                         static_tex,
                         buf_srv,
-                    };
+                    });
                 }
             }
         }
@@ -5389,7 +5425,7 @@ impl State {
                 made.push((slot, u32::MAX));
                 continue;
             };
-            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
+            self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Few::default() });
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -5573,12 +5609,19 @@ impl State {
                                 |view, stored, buf_copy| {
                                     let _ = crate::residency::take_staging_deferred();
                                     TESTED_DEPTH.set((tested.0, false));
+                                    let tr = xray_t.then(std::time::Instant::now);
+                                    let by_copy = buf_copy.is_some() && kind != ResourceType::Uav;
                                     if let Some((shadow, address, len)) = buf_copy
                                         && kind != ResourceType::Uav
                                     {
                                         shadow.refresh(list, *address, *len);
                                     } else {
                                         readable(list, kind, view);
+                                    }
+                                    if let Some(t) = tr {
+                                        let at = if by_copy { 0 } else if stored.texture { 1 } else { 2 };
+                                        POST_STATS[at].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                        POST_STATS[at + 3].fetch_add(1, Ordering::Relaxed);
                                     }
                                     let depth = TESTED_DEPTH.get().1;
                                     TESTED_DEPTH.set((tested.0, tested.1 || depth));
@@ -5604,8 +5647,13 @@ impl State {
                                 },
                             );
                             if need_tabled && let Some(title) = title_first {
+                                let tm = xray_t.then(std::time::Instant::now);
                                 host.texture_slot_tabled(title + k, true);
                                 host.mirror_after(list, title + k, table + u64::from(k) * 32);
+                                if let Some(t) = tm {
+                                    POST_STATS[6].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                                    POST_STATS[7].fetch_add(1, Ordering::Relaxed);
+                                }
                             }
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
                             let tested = TESTED_DEPTH.get();
@@ -5810,6 +5858,15 @@ impl State {
                     v[5] as f64 / 1e6,
                     v[11], v[12], v[13],
                     if tmin == u64::MAX { 0 } else { tmin }, tmax,
+                );
+                let p: [u64; 8] = std::array::from_fn(|i| POST_STATS[i].swap(0, Ordering::Relaxed));
+                tracing::info!(
+                    target: "victory_gpu::host",
+                    "[LSD-POST-15S] by_copy={:.1}ms({}) texture={:.1}ms({}) buffer={:.1}ms({}) tabled={:.1}ms({})",
+                    p[0] as f64 / 1e6, p[3],
+                    p[1] as f64 / 1e6, p[4],
+                    p[2] as f64 / 1e6, p[5],
+                    p[6] as f64 / 1e6, p[7],
                 );
             }
         }
@@ -6757,6 +6814,12 @@ fn host_signature(kind: u32, stride: u32) -> Option<&'static ID3D12CommandSignat
     Some(sig)
 }
 
+/// X-Ray: what a table's pass after it is built (`post`) spends: nanoseconds
+/// bringing up to date `[0]` a buffer by its kept copy, `[1]` a texture, `[2]`
+/// another buffer view, then how often each; `[6]` nanoseconds and `[7]`
+/// times the title's own slot was told of.
+static POST_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
 /// Gets what a shader reads or writes through a view ready: buffer data
 /// copied, textures moved to the state they need.
 pub(crate) fn view_kind(view: &View) -> Option<ResourceType> {
@@ -6907,7 +6970,9 @@ struct FreshTable {
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
     epoch: u64,
-    ready: Vec<ReadyReader>,
+    /// (Inline for the usual one or two: a vector here was an allocation
+    /// for nearly every table made.)
+    ready: Few<ReadyReader, 2>,
 }
 
 impl FreshTable {
@@ -6920,7 +6985,7 @@ impl FreshTable {
     fn note_ready(&mut self, epoch: u64, mut reader: ReadyReader, depth: bool) {
         if self.epoch != epoch {
             self.epoch = epoch;
-            self.ready.clear();
+            self.ready = Few::default();
         }
         if self.ready.len() < 64 {
             reader.depth = depth;
@@ -7416,7 +7481,7 @@ mod zero_alloc_tests {
     fn ready_reader_layout_and_fresh_table_matching_and_clearing() {
         const { assert!(std::mem::size_of::<ReadyReader>() <= 24); }
 
-        let mut table = FreshTable { first: 10, epoch: 0, ready: Vec::new() };
+        let mut table = FreshTable { first: 10, epoch: 0, ready: Few::default() };
         assert_eq!(table.ready.capacity(), 0);
         let r = |plan: usize, direct_len: u32, stores: bool, tested_depth: usize| ReadyReader {
             plan,
@@ -7654,7 +7719,7 @@ mod zero_alloc_tests {
         let base_ns = t_base.elapsed().as_nanos() as f64;
 
         // Optimized loop
-        let mut fast_table = FreshTable { first: 0, epoch: 0, ready: Vec::new() };
+        let mut fast_table = FreshTable { first: 0, epoch: 0, ready: Few::default() };
         let mut fast_acc = 0u64;
         let t_fast = Instant::now();
         for i in 0..DRAWS {

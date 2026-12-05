@@ -102,8 +102,12 @@ pub mod signature;
 #[cfg(windows)]
 pub mod streamline;
 mod switch;
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
+pub mod sysinfo;
+#[cfg(windows)]
 mod ab;
+#[cfg(windows)]
+mod hang;
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]

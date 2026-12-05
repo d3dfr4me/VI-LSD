@@ -1745,6 +1745,10 @@ type States = std::collections::HashMap<
 /// concurrently with `batch.fill`/`flush`, `take_snapshots`, `card_before`,
 /// and `heaps_synced` wait.
 fn async_prelude_on() -> bool {
+    // On and off while the title runs (`crate::ab`).
+    if let Some(on) = crate::ab::pick("VICTORY_LSD_ASYNC_PRELUDE") {
+        return on;
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LSD_ASYNC_PRELUDE").is_some_and(|v| v == "1"))
 }
@@ -1798,6 +1802,11 @@ fn async_prelude_ensure_thread() -> &'static AsyncPreludeWorker {
         let _ = std::thread::Builder::new()
             .name("victory-prelude".into())
             .spawn(move || {
+                // The submitting thread waits for this one, so it runs at
+                // the helpers' priority: at normal priority the translating
+                // threads kept it off the processor (8.8 ms of waiting a
+                // frame for 6.6 ms of work on six cores).
+                crate::cores::keep_on_fast_cores("victory-prelude");
                 if std::env::var_os("VICTORY_LSD_SUBMIT_PRIO").is_some_and(|v| v == "1") {
                     use windows_sys::Win32::System::Threading::{
                         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
@@ -1813,6 +1822,16 @@ fn async_prelude_ensure_thread() -> &'static AsyncPreludeWorker {
                         }
                         st.pending.take().unwrap()
                     };
+                    // Only for comparing the two in one run (`crate::ab`).
+                    if let Some(raised) = crate::ab::pick("VICTORY_LSD_PRELUDE_RAISED") {
+                        use windows_sys::Win32::System::Threading::{
+                            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
+                        };
+                        let priority = if raised { THREAD_PRIORITY_HIGHEST } else { THREAD_PRIORITY_NORMAL };
+                        // SAFETY: this thread's own priority.
+                        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+                    }
+                    let began = std::time::Instant::now();
                     let results: Vec<(usize, Option<ID3D12CommandList>)> = if plans.len() >= 4 {
                         let out: Vec<Mutex<Option<(usize, Option<ID3D12CommandList>)>>> =
                             (0..plans.len()).map(|_| Mutex::new(None)).collect();
@@ -1837,6 +1856,7 @@ fn async_prelude_ensure_thread() -> &'static AsyncPreludeWorker {
                             })
                             .collect()
                     };
+                    END_PARTS[2].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.results = Some(results);
                     w.done.notify_one();
@@ -7088,12 +7108,16 @@ impl Host {
         }
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
+        let heaps_ended = split.so_far();
         crate::descriptor::make_waiting();
+        let made_ended = split.so_far();
         if async_preludes_active {
             for (slot_idx, cmd) in async_prelude_finish() {
                 lists[slot_idx] = cmd;
             }
         }
+        END_PARTS[0].fetch_add(made_ended - heaps_ended, Ordering::Relaxed);
+        END_PARTS[1].fetch_add(split.so_far() - made_ended, Ordering::Relaxed);
         split.part(15);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
@@ -9650,6 +9674,11 @@ fn heap_sync_first() -> bool {
 /// another after a wait for flights.
 static HEAP_SYNC_FIRST: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Of the end bucket of [`SPLIT`], the nanoseconds that were not the wait for
+/// the heaps' records: `[0]` making the slots that waited for a host copy,
+/// `[1]` waiting for the prelude thread; `[2]` what that thread worked.
+static END_PARTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// Counts into [`SPLIT`].
 struct Split(std::cell::Cell<std::time::Instant>);
 
@@ -9687,6 +9716,7 @@ fn submit_split_line(frames: f64) {
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+    let end: [f64; 3] = std::array::from_fn(|i| END_PARTS[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15].iter().map(|&i| ms[i]).sum();
     if all + after <= 0.0 {
         return;
@@ -9698,7 +9728,8 @@ fn submit_split_line(frames: f64) {
          before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies \
          in the card's memory, {:.1} sending the lists (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the \
          submission lock, {:.1} planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is \
-         swept; at the end {:.1} waiting for the heaps' records; after the sending {after:.1} (the flight noted, landed lists \
+         swept; at the end {:.1} waiting for the heaps' records (of them {:.1} making the slots that waited, {:.1} waiting for the \
+         prelude thread, which worked {:.1}); after the sending {after:.1} (the flight noted, landed lists \
          reset and given back)",
         ms[0],
         ms[8],
@@ -9721,6 +9752,9 @@ fn submit_split_line(frames: f64) {
         ms[13],
         ms[14],
         ms[15],
+        end[0],
+        end[1],
+        end[2],
     );
     let [first, again] = [0, 1].map(|i| HEAP_SYNC_FIRST[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if first + again > 0.0 {
