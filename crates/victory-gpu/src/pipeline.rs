@@ -410,6 +410,14 @@ pub(crate) fn builder_rests(why: &'static str) {
     }
 }
 
+/// Whether the title's rays find what is there this frame: its structure
+/// builder runs. The reflections' sky-miss program stands aside otherwise
+/// (`draw.rs`, `sky_miss_left_out`).
+#[cfg(windows)]
+pub(crate) fn rays_found() -> bool {
+    builder_runs()
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
@@ -542,6 +550,12 @@ pub(crate) fn host_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
         return None;
     }
     make::ready(&pipeline(this).host)
+}
+
+/// A frame reached our window (`VICTORY_HELD_FRAME_MS`).
+#[cfg(windows)]
+pub(crate) fn presented() {
+    make::presented();
 }
 
 /// Host pipelines queued and not made yet.

@@ -497,7 +497,7 @@ extern "system" fn is_complete(this: Array, index: u32) -> bool {
         // SAFETY: as above.
         let written = &unsafe { &*this }.state.written;
         if let Some(at) = written.get(index as usize).map(|w| w.swap(0, Ordering::Relaxed)).filter(|&at| at != 0) {
-            stream_log::line(format_args!("P\t{:x}\t{at}\t{}", this as usize, stream_log::now()));
+            stream_log::poll(this as usize, at, stream_log::now());
         }
     }
     done
@@ -643,26 +643,41 @@ fn scheduler() -> Option<&'static Scheduler> {
             Some(n) if n > 0 => n as usize,
             _ => std::thread::available_parallelism().map_or(4, |n| n.get()),
         };
-        let priority = number("VICTORY_DSTORAGE_PRIORITY").map_or(-1, |p| if p == 15 { 15 } else { p.clamp(-2, 2) });
+        let priority = worker_priority();
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
                     .spawn(move || {
-                        #[cfg(windows)]
-                        if priority != 0 {
-                            use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
-                            // SAFETY: this thread's own priority.
-                            unsafe { SetThreadPriority(GetCurrentThread(), priority) };
-                        }
+                        set_worker_priority();
                         work(scheduler)
                     })
                     .is_ok()
             })
             .count();
+        WORKERS.store(started as u64, Ordering::Relaxed);
         tracing::info!(workers = started, priority, "dstorage: workers (VICTORY_DSTORAGE_WORKERS, VICTORY_DSTORAGE_PRIORITY)");
     });
     Some(scheduler)
+}
+
+/// The workers' thread priority (`VICTORY_DSTORAGE_PRIORITY`).
+fn worker_priority() -> i32 {
+    std::env::var("VICTORY_DSTORAGE_PRIORITY")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .map_or(-1, |p| if p == 15 { 15 } else { p.clamp(-2, 2) })
+}
+
+/// Gives the calling thread the workers' priority.
+fn set_worker_priority() {
+    let priority = worker_priority();
+    #[cfg(windows)]
+    if priority != 0 {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
+        // SAFETY: this thread's own priority.
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) };
+    }
 }
 
 impl Scheduler {
@@ -717,39 +732,108 @@ fn walls_request(request: &Request, result: &Result<(), HRESULT>, started: std::
     );
 }
 
+#[path = "dstorage_offload.rs"]
+mod offload;
+
 /// The streaming log (`VICTORY_DSTORAGE_LOG=<file>`): a line for every
 /// request (`R`: queue, number, file, offset, source bytes, destination
 /// bytes, options, when enqueued, submitted, started, done, result), every
 /// status entry written (`S`: array, number, when enqueued, when written),
 /// the title's first look at it after (`P`: array, when written, when
-/// seen), every file opened (`F`), and each second what the title's mapping
-/// calls cost (`M`, `xmem::map_costs`). Times are milliseconds since the
-/// Unix epoch.
+/// seen), every file opened (`F`), each second what the title's mapping
+/// calls cost (`M`, `xmem::map_costs`), each second where the workers'
+/// time went (`W`: when, workers, their wall time, running requests,
+/// waiting for the lock, waiting for work, then reading files, writing
+/// destinations and of that filling them, in ms), and lines lost because
+/// the writer fell behind (`D`: when, how many). Times are milliseconds
+/// since the Unix epoch.
+///
+/// The threads that log (workers, the title's) only put the line's numbers
+/// in a queue, without waiting; one writer thread formats them and writes
+/// them in batches. A full queue drops the line and counts it.
 pub(crate) mod stream_log {
     use super::*;
     use std::io::Write;
+    use std::sync::mpsc::{SyncSender, TrySendError};
 
-    type Log = Mutex<std::io::BufWriter<std::fs::File>>;
+    enum Entry {
+        R([u64; 11], HRESULT),
+        S(usize, u64, u64, u64),
+        P(usize, u64, u64),
+        Text(String),
+    }
 
-    fn log() -> Option<&'static Log> {
-        static LOG: OnceLock<Option<Log>> = OnceLock::new();
-        LOG.get_or_init(|| {
-            let path = std::env::var_os("VICTORY_DSTORAGE_LOG")?;
-            let file = std::fs::File::create(&path).ok()?;
-            std::thread::spawn(|| {
-                loop {
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                    if let Some(costs) = super::super::xmem::map_costs() {
-                        line(format_args!("M\t{}\t{costs}", now()));
+    static DROPPED: AtomicU64 = AtomicU64::new(0);
+
+    fn queue() -> Option<&'static SyncSender<Entry>> {
+        static QUEUE: OnceLock<Option<SyncSender<Entry>>> = OnceLock::new();
+        QUEUE
+            .get_or_init(|| {
+                let path = std::env::var_os("VICTORY_DSTORAGE_LOG")?;
+                let file = std::fs::File::create(&path).ok()?;
+                let (sender, entries) = std::sync::mpsc::sync_channel::<Entry>(1 << 16);
+                std::thread::Builder::new()
+                    .name("dstorage stream log".into())
+                    .spawn(move || {
+                        let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
+                        let mut dropped = 0;
+                        while let Ok(first) = entries.recv() {
+                            for entry in std::iter::once(first).chain(entries.try_iter()) {
+                                let _ = match entry {
+                                    Entry::R(v, hr) => writeln!(
+                                        out,
+                                        "R\t{}\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{}\t{:x}",
+                                        v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], hr
+                                    ),
+                                    Entry::S(array, seq, enqueued, at) => {
+                                        writeln!(out, "S\t{array:x}\t{seq}\t{enqueued}\t{at}")
+                                    }
+                                    Entry::P(array, at, seen) => writeln!(out, "P\t{array:x}\t{at}\t{seen}"),
+                                    Entry::Text(text) => writeln!(out, "{text}"),
+                                };
+                            }
+                            let now = DROPPED.load(Ordering::Relaxed);
+                            if now != dropped {
+                                let _ = writeln!(out, "D\t{}\t{}", super::stream_log::now(), now - dropped);
+                                dropped = now;
+                            }
+                            let _ = out.flush();
+                        }
+                    })
+                    .ok()?;
+                std::thread::spawn(|| {
+                    let mut last = std::time::Instant::now();
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(1));
+                        if let Some(costs) = super::super::xmem::map_costs() {
+                            line(format_args!("M\t{}\t{costs}", now()));
+                        }
+                        // W: when, the workers, their wall time, and of it
+                        // running, waiting for the lock, waiting for work
+                        // (ms); the rest they were ready but not running.
+                        let wall = last.elapsed().as_millis() as u64;
+                        last = std::time::Instant::now();
+                        let workers = WORKERS.load(Ordering::Relaxed);
+                        let [busy, lock, idle, read, dest, fill] =
+                            [BUSY, LOCK, IDLE, READ, DEST, FILL].map(|i| WORKER_NS[i].swap(0, Ordering::Relaxed) / 1_000_000);
+                        line(format_args!(
+                            "W\t{}\t{workers}\t{}\t{busy}\t{lock}\t{idle}\t{read}\t{dest}\t{fill}",
+                            now(),
+                            wall * workers
+                        ));
                     }
-                    if let Some(log) = log() {
-                        let _ = log.lock().unwrap_or_else(|e| e.into_inner()).flush();
-                    }
-                }
-            });
-            Some(Mutex::new(std::io::BufWriter::with_capacity(1 << 20, file)))
-        })
-        .as_ref()
+                });
+                Some(sender)
+            })
+            .as_ref()
+    }
+
+    fn put(entry: Entry) {
+        if let Some(queue) = queue()
+            && let Err(TrySendError::Full(_)) = queue.try_send(entry)
+        {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub(crate) fn on() -> bool {
@@ -764,10 +848,21 @@ pub(crate) mod stream_log {
             .map_or(0, |t| t.as_millis() as u64)
     }
 
+    /// A rare line (files, the per-second costs): formatted here.
     pub(super) fn line(text: std::fmt::Arguments) {
-        if let Some(log) = log() {
-            let _ = writeln!(log.lock().unwrap_or_else(|e| e.into_inner()), "{text}");
+        if on() {
+            put(Entry::Text(text.to_string()));
         }
+    }
+
+    /// A status entry written.
+    pub(super) fn status(array: usize, seq: u64, enqueued: u64, at: u64) {
+        put(Entry::S(array, seq, enqueued, at));
+    }
+
+    /// The title's first look at a written status entry.
+    pub(super) fn poll(array: usize, at: u64, seen: u64) {
+        put(Entry::P(array, at, seen));
     }
 
     pub(super) fn request(job: &Job, started: std::time::Instant, result: &Result<(), HRESULT>) {
@@ -777,32 +872,91 @@ pub(crate) mod stream_log {
         let now = now();
         let ago = |t: Option<std::time::Instant>| now - t.map_or(0, |t| t.elapsed().as_millis() as u64);
         let r = &job.request;
-        line(format_args!(
-            "R\t{}\t{}\t{:x}\t{}\t{}\t{}\t{:x}\t{}\t{}\t{}\t{now}\t{:x}",
-            job.lane,
-            job.seq,
-            r.source as usize,
-            r.offset,
-            r.source_size,
-            r.destination_size,
-            r.options,
-            ago(job.note.enqueued),
-            ago(job.note.submitted),
-            ago(Some(started)),
-            result.err().unwrap_or(0)
+        put(Entry::R(
+            [
+                job.lane,
+                job.seq,
+                r.source as u64,
+                r.offset,
+                u64::from(r.source_size),
+                u64::from(r.destination_size),
+                r.options,
+                ago(job.note.enqueued),
+                ago(job.note.submitted),
+                ago(Some(started)),
+                now,
+            ],
+            result.err().unwrap_or(0),
         ));
     }
 }
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    use std::time::Instant;
+    let add = |i: usize, since: Instant| WORKER_NS[i].fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
+            let idle = Instant::now();
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
+            add(IDLE, idle);
             continue;
         };
         drop(lanes);
+        let busy = Instant::now();
+        // BCPack requests go to the laptop while under its in-flight cap
+        // (`VICTORY_OFFLOAD`); this worker takes the next request.
+        let Some(job) = offload::hand_over(job) else {
+            add(BUSY, busy);
+            let locking = Instant::now();
+            lanes = scheduler.lock();
+            add(LOCK, locking);
+            continue;
+        };
+        let local = (job.request.options & BCPACK != 0).then(std::time::Instant::now);
+        LOCK_IN_RUN.set(0);
+        lanes = run(scheduler, job, execute);
+        let locked = LOCK_IN_RUN.get();
+        WORKER_NS[LOCK].fetch_add(locked, Ordering::Relaxed);
+        WORKER_NS[BUSY].fetch_add((busy.elapsed().as_nanos() as u64).saturating_sub(locked), Ordering::Relaxed);
+        if let Some(local) = local {
+            offload::count_local(local);
+        }
+    }
+}
+
+/// The workers' time, in nanoseconds since the stream log last took it:
+/// running requests, waiting for the scheduler's lock, and waiting for
+/// work. What the workers' wall time has beyond these is time they were
+/// ready but not running (`W` lines of the stream log).
+///
+/// Then, of all threads writing destinations (workers and the offload's):
+/// reading files, in [`into_destination`] in all, and of that in its
+/// `fill` (inflating, unpacking, or a raw read).
+static WORKER_NS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+const BUSY: usize = 0;
+const LOCK: usize = 1;
+const IDLE: usize = 2;
+const READ: usize = 3;
+const DEST: usize = 4;
+const FILL: usize = 5;
+/// Workers started.
+static WORKERS: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Nanoseconds this thread waited for the scheduler's lock in [`run`].
+    static LOCK_IN_RUN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs a request with `execute`, and finishes it: logs, then the
+/// scheduler (returned locked).
+fn run(
+    scheduler: &'static Scheduler,
+    job: Job,
+    execute: impl FnOnce(&Request) -> Result<(), HRESULT>,
+) -> MutexGuard<'static, Lanes> {
+    {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
@@ -820,13 +974,16 @@ fn work(scheduler: &'static Scheduler) {
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
-        lanes = scheduler.lock();
+        let locking = std::time::Instant::now();
+        let mut lanes = scheduler.lock();
+        LOCK_IN_RUN.set(LOCK_IN_RUN.get() + locking.elapsed().as_nanos() as u64);
         lanes.finish(&job, result);
         lanes.count(&job, started);
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
+        lanes
     }
 }
 
@@ -983,7 +1140,7 @@ impl Lane {
                 .next();
             if stream_log::on() {
                 let at = stream_log::now();
-                stream_log::line(format_args!("S\t{:x}\t{seq}\t{}\t{at}", status.array as usize, status.enqueued));
+                stream_log::status(status.array as usize, seq, status.enqueued, at);
                 status.written().store(at, Ordering::Relaxed);
             }
             status
@@ -1464,6 +1621,19 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     Ok(())
 }
 
+/// Writes a request's destination from bytes decoded elsewhere (the
+/// offload server), exactly the destination's size.
+fn write_decoded(request: &Request, decoded: &[u8]) -> Result<(), HRESULT> {
+    let size = request.destination_size as usize;
+    if decoded.len() != size || request.destination.is_null() {
+        return Err(INVALID_DATA);
+    }
+    into_destination(request, size, |out| {
+        out.copy_from_slice(&decoded[..out.len()]);
+        Ok(out.len())
+    })
+}
+
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required. libdeflate, which takes a whole stream and
@@ -1586,7 +1756,9 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         tries += 1;
         victory_gpu::kernel_will_write(out.as_ptr() as usize + done, out.len() - done);
     };
-    READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let spent = started.elapsed().as_nanos() as u64;
+    READING.fetch_add(spent, Ordering::Relaxed);
+    WORKER_NS[READ].fetch_add(spent, Ordering::Relaxed);
     result
 }
 
@@ -1596,6 +1768,24 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 /// physical pages are too when they are consecutive pages of one
 /// allocation, and otherwise go through a buffer.
 fn into_destination(
+    request: &Request,
+    len: usize,
+    mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+) -> Result<(), HRESULT> {
+    let started = std::time::Instant::now();
+    let fill = |out: &mut [u8]| {
+        let filling = std::time::Instant::now();
+        let n = fill(out);
+        WORKER_NS[FILL].fetch_add(filling.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        n
+    };
+    let result = into_destination_timed(request, len, fill);
+    WORKER_NS[DEST].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    result
+}
+
+/// [`into_destination`], untimed.
+fn into_destination_timed(
     request: &Request,
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
@@ -2382,6 +2572,115 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, bc4_blocks());
+    }
+
+    #[test]
+    fn decoded_bytes_are_written_only_at_the_destination_size() {
+        let mut out = [0u8; 16];
+        let r = request(4 << 1 | MEMORY_SOURCE, out.as_mut_ptr().cast(), 16, [0u8; 4].as_ptr().cast(), 0, 4);
+        assert_eq!(write_decoded(&r, &[7; 8]), Err(INVALID_DATA));
+        assert_eq!(out, [0; 16]);
+        assert_eq!(write_decoded(&r, &[7; 16]), Ok(()));
+        assert_eq!(out, [7; 16]);
+    }
+
+    /// Replays the BCPack requests of a streaming log through the offload
+    /// and checks every result against decoding here, with the PC's CPU
+    /// time for both:
+    /// `VICTORY_OFFLOAD=<ip> VICTORY_REPLAY_LOG=<x.stream.tsv>
+    /// VICTORY_REPLAY_GAME=<folder G:\ stands for> [VICTORY_REPLAY_MB=200]
+    /// VICTORY_DSTORAGE_WORKERS=2 cargo test --release -p victory-hle offload_replay -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn offload_replay() {
+        let var = |n: &str| std::env::var(n).unwrap_or_else(|_| panic!("{n} unset"));
+        let game = std::path::PathBuf::from(var("VICTORY_REPLAY_GAME"));
+        let limit: u64 = std::env::var("VICTORY_REPLAY_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(200) << 20;
+        // The built-in tables, which the server has too.
+        let dir = tempfile::tempdir().unwrap().keep();
+        std::fs::write(dir.join("tables.bin"), include_bytes!("../../../victory-formats/src/bcpack-tables.bin")).unwrap();
+        use_bcpack_tables(dir);
+        let log = std::fs::read_to_string(var("VICTORY_REPLAY_LOG")).unwrap();
+        let mut files = HashMap::new();
+        let mut opened: HashMap<String, usize> = HashMap::new();
+        let mut reads = Vec::new();
+        let mut total = 0u64;
+        for line in log.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            match f.as_slice() {
+                ["F", addr, path, ..] => {
+                    let path = path.trim_start_matches("G:\\").trim_start_matches(".\\");
+                    files.insert(addr.to_string(), game.join(path));
+                }
+                ["R", _, _, file, offset, src, dst, options, ..] if total < limit => {
+                    let options = u64::from_str_radix(options, 16).unwrap();
+                    if options & BCPACK == 0 || options & MEMORY_SOURCE != 0 {
+                        continue;
+                    }
+                    let Some(path) = files.get(*file) else { continue };
+                    let key = path.to_string_lossy().into_owned();
+                    let handle = *opened.entry(key).or_insert_with(|| open(path) as usize);
+                    let (src, dst): (u32, u32) = (src.parse().unwrap(), dst.parse().unwrap());
+                    total += u64::from(dst);
+                    reads.push((options & !PAGE_DESTINATION, handle, offset.parse::<u64>().unwrap(), src, dst));
+                }
+                _ => {}
+            }
+        }
+        println!("{} BCPack requests, {:.1} MB out", reads.len(), total as f64 / 1e6);
+        let cpu = || {
+            use windows_sys::Win32::Foundation::FILETIME;
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+            let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+            let [a, b, c, d] = &mut t;
+            // SAFETY: our own process; four out parameters.
+            unsafe { GetProcessTimes(GetCurrentProcess(), a, b, c, d) };
+            let ft = |f: &FILETIME| (u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime)) as f64 / 1e7;
+            ft(&t[2]) + ft(&t[3])
+        };
+        let make = |&(options, file, offset, src, dst): &(u64, usize, u64, u32, u32), out: &mut Vec<u8>| {
+            *out = vec![0; dst as usize];
+            let mut r = request(options, out.as_mut_ptr().cast(), dst as usize, file as *const c_void, offset, src as usize);
+            r.intermediate_size = dst.saturating_mul(2).max(1 << 16);
+            r
+        };
+        // Wait for the connection (and its settings).
+        let start = Instant::now();
+        while !offload::stats().iter().any(|&(n, v)| n == "connected" && v == 1) {
+            assert!(start.elapsed() < Duration::from_secs(10), "no offload connection");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let before = offload::stats();
+        let (wall, cpu0) = (Instant::now(), cpu());
+        let mut offloaded = vec![Vec::new(); reads.len()];
+        for (chunk, outs) in reads.chunks(64).zip(offloaded.chunks_mut(64)) {
+            let (queue, array) = (new_queue(0), status_array(1));
+            for (read, out) in chunk.iter().zip(outs.iter_mut()) {
+                enqueue(queue, &make(read, out));
+            }
+            enqueue_status(queue, array, 0);
+            void(queue, 0x30);
+            assert_eq!(wait(array, 0), S_OK);
+            void(queue, 0x10);
+            void(array, 0x10);
+        }
+        let (offload_wall, offload_cpu) = (wall.elapsed().as_secs_f64(), cpu() - cpu0);
+        let (wall, cpu0) = (Instant::now(), cpu());
+        let mut mismatches = 0;
+        for (read, got) in reads.iter().zip(&offloaded) {
+            let mut here = Vec::new();
+            assert_eq!(execute(&make(read, &mut here)), Ok(()));
+            mismatches += usize::from(here != *got);
+        }
+        let (local_wall, local_cpu) = (wall.elapsed().as_secs_f64(), cpu() - cpu0);
+        println!("offload pass: {offload_wall:.2} s, {:.1} MB/s out, PC CPU {offload_cpu:.2} s", total as f64 / 1e6 / offload_wall);
+        println!("local pass (one thread): {local_wall:.2} s, PC CPU {local_cpu:.2} s");
+        for ((name, after), (_, was)) in offload::stats().into_iter().zip(before) {
+            println!("  {name}: {}", after.wrapping_sub(was));
+        }
+        println!("mismatches: {mismatches}");
+        assert_eq!(mismatches, 0);
     }
 
     #[test]

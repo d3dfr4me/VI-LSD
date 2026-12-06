@@ -64,6 +64,8 @@ mod land;
 mod lightprobe;
 #[cfg(windows)]
 pub mod lsd_xray;
+#[cfg(windows)]
+mod sysmem_tally;
 pub mod list;
 pub mod object;
 pub mod pipeline;

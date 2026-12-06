@@ -280,13 +280,20 @@ pub fn use_console_timers() {
 /// `VICTORY_PROCESS_PRIORITY=normal`: as it was started.
 #[cfg(windows)]
 fn ahead_of_other_programs() {
-    use windows_sys::Win32::System::Threading::{ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, SetPriorityClass};
-    if std::env::var_os("VICTORY_PROCESS_PRIORITY").is_some_and(|v| v == "normal" || v == "0") {
+    use windows_sys::Win32::System::Threading::{
+        ABOVE_NORMAL_PRIORITY_CLASS, GetCurrentProcess, HIGH_PRIORITY_CLASS, SetPriorityClass,
+    };
+    let wanted = std::env::var("VICTORY_PROCESS_PRIORITY").unwrap_or_default();
+    let wanted = wanted.trim();
+    if wanted == "normal" || wanted == "0" {
         return;
     }
+    // `high`: the high class (a test, 2026-12-05: whether streaming's workers
+    // get processors sooner; there time critical and highest are both 15).
+    let (class, name) = if wanted == "high" { (HIGH_PRIORITY_CLASS, "high") } else { (ABOVE_NORMAL_PRIORITY_CLASS, "above normal") };
     // SAFETY: a plain process setting.
-    let set = unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) } != 0;
-    tracing::info!(set, "the process runs above normal priority (VICTORY_PROCESS_PRIORITY=normal: not)");
+    let set = unsafe { SetPriorityClass(GetCurrentProcess(), class) } != 0;
+    tracing::info!(set, "the process runs at {name} priority (VICTORY_PROCESS_PRIORITY=normal|high)");
 }
 
 #[cfg(test)]

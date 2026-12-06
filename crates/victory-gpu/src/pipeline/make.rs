@@ -317,6 +317,13 @@ impl Pending {
         &self.key
     }
 
+    /// Whether its draws wait on the screen budget and go in the screen
+    /// queue: a pass over the screen, or any graphics draw while
+    /// [`wait_all`] is on.
+    fn waits_as_screen(&self) -> bool {
+        (self.screen || (self.graphics.is_some() && wait_all())) && screens_first()
+    }
+
     fn make(&self) {
         self.make_with(|| {
             let began = Instant::now();
@@ -410,6 +417,74 @@ fn screens_first() -> bool {
     !screen_budget().is_zero()
 }
 
+/// `VICTORY_PIPELINE_WAIT_ALL` (on; `0` off): every graphics draw waits for
+/// its pipeline as passes over the screen do ([`screen_budget`], 10 s a
+/// frame), instead of being dropped once the frame's half second of budget
+/// is spent. Dropped, a draw is missing from the picture until a worker has
+/// made its pipeline: whole stands of trees and bushes went missing for
+/// about a second and came back. A hitch once (the library has the pipeline
+/// the next run) against a picture with things missing. While it is on,
+/// waits stop once a frame is held 20 s ([`held_limit`]), under the title's
+/// 30 s watchdog. Dispatches keep the half-second budget.
+fn wait_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_ALL").is_none_or(|v| v != "0"))
+}
+
+static PRESENTED_US: AtomicU64 = AtomicU64::new(0);
+static EPOCH: OnceLock<Instant> = OnceLock::new();
+/// The present whose held frame was told of (one line per held frame).
+static HELD_TOLD: AtomicU64 = AtomicU64::new(0);
+
+fn since_epoch_us() -> u64 {
+    EPOCH.get_or_init(Instant::now).elapsed().as_micros() as u64
+}
+
+/// A frame reached our window.
+pub(crate) fn presented() {
+    if held_limit().is_some() {
+        PRESENTED_US.store(since_epoch_us() + 1, Ordering::Relaxed);
+    }
+}
+
+/// How long the title may go without a present before pipeline waits stop
+/// (`VICTORY_HELD_FRAME_MS`; 20 s with [`wait_all`], else off). The title's
+/// GPU watchdog ends the game after 30 s without a frame tick; budgets are
+/// per title frame, so one held frame could otherwise wait a whole budget
+/// for each of several pipelines and stay held past 30 s.
+fn held_limit() -> Option<Duration> {
+    static LIMIT: OnceLock<Option<Duration>> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let millis = match std::env::var("VICTORY_HELD_FRAME_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+            Some(ms) => ms,
+            None if wait_all() => 20_000,
+            None => return None,
+        };
+        tracing::info!(millis, "pipeline waits stop once a frame is held this long");
+        (millis > 0).then(|| Duration::from_millis(millis))
+    })
+}
+
+/// What is left of [`held_limit`] since the last present (`None`: no limit,
+/// or nothing presented yet). Past it, says so once for that present.
+fn held_room() -> Option<Duration> {
+    let limit = held_limit()?;
+    let at = PRESENTED_US.load(Ordering::Relaxed);
+    if at == 0 {
+        return None;
+    }
+    let held = Duration::from_micros(since_epoch_us().saturating_sub(at - 1));
+    let room = limit.saturating_sub(held);
+    if room.is_zero() && HELD_TOLD.swap(at, Ordering::Relaxed) != at {
+        tracing::warn!(
+            held_ms = held.as_millis() as u64,
+            still_being_made = waiting(),
+            "a frame held past VICTORY_HELD_FRAME_MS: its draws do not wait for pipelines until the next present"
+        );
+    }
+    Some(room)
+}
+
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
@@ -484,9 +559,10 @@ fn shared_budget() -> bool {
 
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
-    let screen = p.screen && screens_first();
+    let screen = p.waits_as_screen();
     let budget = if screen { screen_budget() } else { wait_budget() };
-    if budget.is_zero() {
+    let room = held_room();
+    if budget.is_zero() || room.is_some_and(|r| r.is_zero()) {
         return;
     }
     // The frame the budget belongs to, and what was waited of it (or is
@@ -499,7 +575,7 @@ fn wait(p: &Pending, frame: u64) {
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
         }
-        let left = budget.saturating_sub(spent.1);
+        let left = budget.saturating_sub(spent.1).min(room.unwrap_or(Duration::MAX));
         if shared {
             spent.1 += left;
         }
@@ -520,7 +596,7 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
-    if screen && waited > Duration::from_millis(500) {
+    if p.screen && screens_first() && waited > Duration::from_millis(500) {
         tracing::info!(
             ms = waited.as_millis() as u64,
             made = p.made.get().is_some(),
@@ -605,7 +681,7 @@ impl Queue {
             return None;
         }
         p.queue_state.store(priority, Ordering::Relaxed);
-        if priority == REQUESTED && p.screen && screens_first() {
+        if priority == REQUESTED && p.waits_as_screen() {
             self.screen.push_back(p.clone());
         } else if priority == REQUESTED {
             self.requested.push_back(p.clone());

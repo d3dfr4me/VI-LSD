@@ -68,6 +68,7 @@ BASE_ENV = {
     "VICTORY_AMBIENT_AIR": "1.5",
     "VICTORY_AMBIENT_SPECULAR": "1",
     "VICTORY_EARLY_DEPTH": "1",
+    "VICTORY_NAN_SCRUB": "1",
     "VICTORY_LEAVE_OUT": "02384a60fda6f2d0,731a39171b568298",
     "VICTORY_PIPELINE_BOOK": "1",
     "VICTORY_PANEL": "0",
@@ -433,6 +434,11 @@ def main():
     console_profile = cfg.get("console_profile") or "series-s"
 
     env = build_env_from_settings(cfg, force_champ=args.champ)
+    # BCPack offload to another machine running lsd-offload, as lsd-play.ps1
+    # does (an IP, optionally :port; empty: off). --set VICTORY_OFFLOAD= turns it off.
+    offload_ip = str(cfg.get("offload_ip") or "").strip()
+    if offload_ip:
+        env["VICTORY_OFFLOAD"] = offload_ip
     for item in args.set:
         if "=" not in item:
             ap.error(f"Invalid --set {item!r}")

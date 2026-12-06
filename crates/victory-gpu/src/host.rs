@@ -568,10 +568,11 @@ fn sweep() {
             let [loc_b, loc_u, nloc_b, nloc_u] = host().and_then(|h| h.video_memory()).unwrap_or([0; 4]);
             let sh_kept = crate::pipeline::kept();
             let vc = crate::resource::lsd_vram_census();
+            let sys_gpu = crate::sysmem_tally::alive();
             let mib = |x: u64| x >> 20;
             tracing::info!(
                 target: "victory_gpu::host",
-                "[LSD-RAM-XRAY] dxgi(loc={}/{}MB nloc={}/{}MB) | rt(cnt={} {}MB idle10s={}MB unmap={}MB twin={}MB) fill(cnt={} {}MB) | buf(vram={}MB l0={}MB inpl={}MB bef={}MB) | loose(cnt={} sys={}MB[s05={} g09={} 32b={} oth={}] bar={}MB(cop={}MB) cov={}MB unsized={}MB copied={}MB mapped={}MB | pin: arc={}MB(idle5s={}MB) com={}MB rec={}MB evict={}MB unmap={}MB sweep={}MB) | pool(tex={}MB stg={}MB live_stg={}MB) | up(scr={}MB oth={}MB sp={}MB snd={}MB) | lists(alive={} fresh={} idle={} prel={}) | valloc(bef={}MB chg={}MB oth={}MB) sh(c={}MB d={}MB lib={}MB) ret={}",
+                "[LSD-RAM-XRAY] dxgi(loc={}/{}MB nloc={}/{}MB) | rt(cnt={} {}MB idle10s={}MB unmap={}MB twin={}MB) fill(cnt={} {}MB) | buf(vram={}MB l0={}MB inpl={}MB bef={}MB) | loose(cnt={} sys={}MB[s05={} g09={} 32b={} oth={}] bar={}MB(cop={}MB) cov={}MB unsized={}MB copied={}MB mapped={}MB | pin: arc={}MB(idle5s={}MB) com={}MB rec={}MB evict={}MB unmap={}MB sweep={}MB) | pool(tex={}MB stg={}MB live_stg={}MB) | up(scr={}MB oth={}MB sp={}MB snd={}MB) | lists(alive={} fresh={} idle={} prel={}) | valloc(bef={}MB chg={}MB oth={}MB) sh(c={}MB d={}MB lib={}MB) ret={} | sysgpu(up={}MB/{} sh={}MB/{} rb={}MB/{} drv={}MB) top[{}]",
                 mib(loc_u), mib(loc_b), mib(nloc_u), mib(nloc_b),
                 vc[0], mib(vc[1]), mib(vc[2]), mib(vc[3]), mib(vc[4]), vc[5], mib(vc[6]),
                 mib(b.buf_card_vram), mib(b.buf_l0_sysram), mib(b.buf_inplace), mib(b.before_vec),
@@ -582,7 +583,10 @@ fn sweep() {
                 mib(alive_scratch), mib(alive_other_up), mib(up_sp), mib(send_sp),
                 alive_lists, fresh_lists, idle_lists, preludes_alive,
                 mib(b.valloc_before), mib(b.valloc_chgonly), mib(b.valloc_other),
-                mib(sh_kept[1]), mib(sh_kept[3]), mib(sh_kept[4]), retired_cnt
+                mib(sh_kept[1]), mib(sh_kept[3]), mib(sh_kept[4]), retired_cnt,
+                mib(sys_gpu[0].0), sys_gpu[0].1, mib(sys_gpu[1].0), sys_gpu[1].1, mib(sys_gpu[2].0), sys_gpu[2].1,
+                mib(nloc_u.saturating_sub(sys_gpu.iter().map(|k| k.0).sum::<u64>())),
+                crate::sysmem_tally::top_sites(10)
             );
         }
     }
@@ -2693,6 +2697,20 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
     })
 }
 
+/// Victory-LSD (`VICTORY_LSD_SCRATCH_SPARE_MB=<mb>`, 16 to 1024): the most
+/// bytes of scratch chunks kept for reuse while no list holds them, in place
+/// of 32 MiB (`VICTORY_LSD_LAZY_LIST_HOST=1`) or [`SPARE_MOST`]. A chunk the
+/// pool lets go is often not freed at all: descriptor slots that pointed into
+/// it hold it (`VICTORY_SLOT_HOLDS`), so letting it go only makes the next
+/// list create a new one beside it. Run p17 (2026-12-05): lists held
+/// 100-220 MB of scratch, chunks alive 480-830 MB, the spare always empty.
+fn scratch_spare_mb() -> Option<u64> {
+    static MB: OnceLock<Option<u64>> = OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_LSD_SCRATCH_SPARE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| mb.clamp(16, 1024))
+    })
+}
+
 /// A list is done with `chunks` (it was reset after its submissions ran,
 /// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
 /// without the pool.
@@ -2705,7 +2723,9 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let cap = if crate::list::lazy_list_host() {
+                let cap = if let Some(mb) = scratch_spare_mb() {
+                    mb << 20
+                } else if crate::list::lazy_list_host() {
                     32 << 20
                 } else {
                     SPARE_MOST
@@ -11004,6 +11024,7 @@ impl Host {
     /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
+    #[track_caller]
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
@@ -11034,6 +11055,11 @@ impl Host {
                 &mut buffer,
             )
         };
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::sysmem_tally::track(b, crate::sysmem_tally::READBACK, size, std::panic::Location::caller());
+        }
         match made {
             Ok(()) => buffer,
             Err(e) => {
@@ -11043,6 +11069,7 @@ impl Host {
         }
     }
 
+    #[track_caller]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
@@ -11087,6 +11114,11 @@ impl Host {
             && let Some(b) = &buffer
         {
             crate::book::made(b, || "an upload buffer".into());
+        }
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::sysmem_tally::track(b, crate::sysmem_tally::UPLOAD, size, std::panic::Location::caller());
         }
         match made {
             Ok(()) => Some((buffer?, data.cast())),
@@ -11261,6 +11293,7 @@ impl Meter {
 
     /// Counts a presented frame.
     fn frame(&mut self, hwnd: HWND) {
+        crate::pipeline::presented();
         #[cfg(feature = "diagnostics")]
         tracing::debug!(target: "victory_gpu::frame", token = crate::frame::current(), "present");
         #[cfg(feature = "diagnostics")]
@@ -12448,6 +12481,7 @@ impl Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
         if size == crate::ahead::SIZE
@@ -12459,6 +12493,7 @@ impl Host {
     }
 
     /// [`Host::shared_buffer`], made now.
+    #[track_caller]
     pub(crate) fn shared_buffer_now(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
@@ -12507,6 +12542,11 @@ impl Host {
             && let Some(b) = &buffer
         {
             crate::book::made(b, || "a shared buffer".into());
+        }
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::sysmem_tally::track(b, crate::sysmem_tally::SHARED, size, std::panic::Location::caller());
         }
         match made {
             Ok(()) => Some((buffer?, data.cast())),

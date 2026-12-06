@@ -183,17 +183,40 @@ pub fn run(opts: WarmOptions) -> Result<()> {
     let began = Instant::now();
     let dir = &layout.pipelines;
 
-    // Step 2: Freeze static-sampler ordering from all known shaders before
-    // computing the warm fingerprint or spawning workers.
+    // The pipelines known, and which of them `--used` takes: those earlier runs
+    // drew with (`early`), took long (`slow`) or the common list names; never
+    // the ones that ended a worker (`bad`).
+    let keys = known::keys(dir);
+    let bad_file = layout.warm_bad_file();
+    let bad_text = std::fs::read_to_string(&bad_file).unwrap_or_default();
+    let bad: HashSet<&str> = bad_text.lines().filter_map(|l| l.split(' ').next()).collect();
+    let early_text = std::fs::read_to_string(layout.early_file()).unwrap_or_default();
+    let early: HashSet<&str> = early_text.lines().filter(|l| !l.is_empty()).collect();
+    let slow_text = std::fs::read_to_string(layout.slow_file()).unwrap_or_default();
+    let slow: HashSet<&str> = slow_text
+        .lines()
+        .filter_map(|l| l.split(' ').next())
+        .filter(|k| !k.is_empty())
+        .collect();
+
+    let shipped: HashSet<&str> = common().collect();
+    let wanted = |key: &str| !opts.used || early.contains(key) || slow.contains(key) || shipped.contains(key);
+
+    // Step 2: Freeze static-sampler ordering before computing the warm
+    // fingerprint or spawning workers: from the shaders of the pipelines
+    // `--used` warms, or from all known shaders without it.
+    let used: Option<Vec<usize>> = opts
+        .used
+        .then(|| (0..keys.len()).filter(|&n| wanted(&keys[n]) && !bad.contains(keys[n].as_str())).collect());
     let mut shaders: Option<Progress> = None;
-    let primed = known::prime_samplers(dir, |total| {
+    let primed = known::prime_samplers(dir, used.as_deref(), |total| {
         shaders.get_or_insert_with(|| Progress::new("warming shaders", total)).tick();
     });
     if let Some(bar) = &shaders {
         bar.finish();
     }
     if primed > 0 {
-        println!("samplers    : primed from {primed} known shaders");
+        println!("samplers    : primed from {primed} shaders{}", if opts.used { " of the used pipelines" } else { " known" });
     }
 
     // Step 3: Compile known pipelines in crash-isolated child processes.
@@ -210,8 +233,6 @@ pub fn run(opts: WarmOptions) -> Result<()> {
     };
 
     let done_file = layout.warm_done_file();
-    let bad_file = layout.warm_bad_file();
-    let keys = known::keys(dir);
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     let mut done: HashSet<&str> = HashSet::new();
     for line in listed.lines() {
@@ -221,25 +242,12 @@ pub fn run(opts: WarmOptions) -> Result<()> {
             done.insert(key);
         }
     }
-    let bad_text = std::fs::read_to_string(&bad_file).unwrap_or_default();
-    let bad: HashSet<&str> = bad_text.lines().filter_map(|l| l.split(' ').next()).collect();
-    let early_text = std::fs::read_to_string(layout.early_file()).unwrap_or_default();
-    let early: HashSet<&str> = early_text.lines().filter(|l| !l.is_empty()).collect();
-    let slow_text = std::fs::read_to_string(layout.slow_file()).unwrap_or_default();
-    let slow: HashSet<&str> = slow_text
-        .lines()
-        .filter_map(|l| l.split(' ').next())
-        .filter(|k| !k.is_empty())
-        .collect();
-
-    let shipped: HashSet<&str> = common().collect();
 
     // Prioritize pipelines earlier runs drew with (`early`), then `slow`, then the rest.
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            let wanted = !opts.used || early.contains(key) || slow.contains(key) || shipped.contains(key);
-            (opts.again || !done.contains(key)) && !bad.contains(key) && wanted
+            (opts.again || !done.contains(key)) && !bad.contains(key) && wanted(key)
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), !slow.contains(keys[n].as_str()), &keys[n]));

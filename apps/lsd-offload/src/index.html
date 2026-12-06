@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>lsd-offload</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#0b0b12;--card:#1a1a19;--line:#ffffff17;--ink:#fff;--ink2:#c3c2b7;--mute:#898781;
+  --blue:#3987e5;--orange:#d95926;--aqua:#199e70;--good:#0ca30c;--warn:#fab219;--bad:#d03b3b}
+*{box-sizing:border-box}
+body{margin:0;padding:20px;font:13px system-ui,sans-serif;color:var(--ink2);background:var(--bg);min-height:100vh}
+/* eye candy stays behind the cards, so the data keeps a flat surface */
+body::before{content:"";position:fixed;inset:-20%;z-index:-2;
+  background:radial-gradient(40% 35% at 20% 20%,#6a2cff55,transparent 70%),radial-gradient(35% 40% at 80% 15%,#00d5ff3d,transparent 70%),radial-gradient(45% 35% at 60% 90%,#ff2c9a38,transparent 70%);
+  animation:drift 24s ease-in-out infinite alternate}
+body::after{content:"";position:fixed;inset:0;z-index:-1;
+  background:linear-gradient(#ffffff08 1px,transparent 1px) 0 0/100% 32px,linear-gradient(90deg,#ffffff08 1px,transparent 1px) 0 0/32px 100%}
+@keyframes drift{to{transform:translate(6%,4%) rotate(6deg) scale(1.08)}}
+@media(prefers-reduced-motion:reduce){*,*::before{animation:none!important;transition:none!important}}
+main{max-width:1280px;margin:auto;display:grid;gap:14px}
+header{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+h1{margin:0 auto 0 0;font-size:26px;letter-spacing:.04em;font-weight:800;
+  background:linear-gradient(90deg,#7fd8ff,#b79bff,#ff8fcf,#7fd8ff) 0 0/300% 100%;-webkit-background-clip:text;background-clip:text;color:transparent;animation:shine 8s linear infinite}
+@keyframes shine{to{background-position:300% 0}}
+.pill{display:flex;align-items:center;gap:7px;padding:5px 12px;border-radius:99px;background:var(--card);border:1px solid var(--line)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--mute)}
+.good .dot{background:var(--good);box-shadow:0 0 10px var(--good);animation:pulse 1.6s infinite}
+.warn .dot{background:var(--warn);box-shadow:0 0 10px var(--warn)}
+.bad .dot{background:var(--bad);box-shadow:0 0 10px var(--bad)}
+@keyframes pulse{50%{opacity:.45}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px 16px;box-shadow:0 10px 30px #0007;min-width:0}
+h2{margin:0 0 8px;font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.12em;color:var(--mute)}
+.top{display:grid;grid-template-columns:230px 1fr;gap:14px}
+.hero{display:grid;place-items:center;text-align:center}
+.ring{--p:0;width:170px;height:170px;border-radius:50%;display:grid;place-items:center;
+  background:conic-gradient(var(--blue) calc(var(--p)*1%),#ffffff14 0);filter:drop-shadow(0 0 14px #3987e566)}
+.ring>div{width:142px;height:142px;border-radius:50%;background:var(--card);display:grid;place-content:center}
+.ring b{font-size:34px;color:var(--ink)}
+.tiles{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+.tile b{display:block;font-size:28px;color:var(--ink);margin:2px 0}
+.tile small,.hero small{color:var(--mute)}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:14px}
+@media(max-width:700px){.top,.charts{grid-template-columns:1fr}.tiles{grid-template-columns:repeat(2,1fr)}}
+.head{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.legend{display:flex;gap:12px}
+.legend i{display:inline-block;width:12px;height:3px;border-radius:2px;margin-right:5px;vertical-align:middle}
+.legend b{color:var(--ink);margin-left:4px}
+canvas{display:block;width:100%;height:170px}
+.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+td,th{padding:6px 10px;text-align:right;border-bottom:1px solid var(--line)}
+th{color:var(--mute);font-weight:500;font-size:11px}td{color:var(--ink)}
+th:first-child,td:first-child{text-align:left;white-space:nowrap}
+tr:last-child td{border-bottom:0}
+form{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:8px 22px}
+label{display:flex;justify-content:space-between;align-items:center;gap:10px;font-family:ui-monospace,monospace}
+input[type=number]{width:96px;background:#0d0d0d;color:var(--ink);border:1px solid var(--line);border-radius:7px;padding:4px 8px;text-align:right}
+input:focus-visible,button:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+input[type=checkbox]{appearance:none;width:36px;height:20px;margin:0;border-radius:99px;background:#ffffff26;position:relative;cursor:pointer;transition:background .2s}
+input[type=checkbox]::after{content:"";position:absolute;top:3px;left:3px;width:14px;height:14px;border-radius:50%;background:#fff;transition:left .2s}
+input[type=checkbox]:checked{background:var(--blue)}
+input[type=checkbox]:checked::after{left:19px}
+button{cursor:pointer;border:1px solid var(--line);border-radius:9px;padding:7px 16px;background:#262624;color:var(--ink);font:inherit;transition:transform .15s,filter .15s}
+button:hover{transform:translateY(-1px);filter:brightness(1.2)}
+form button{grid-column:1/-1;justify-self:start;background:linear-gradient(90deg,#256abf,#6a3fd0);border:0;font-weight:600}
+footer{display:flex;justify-content:flex-end}
+#tip{position:fixed;pointer-events:none;display:none;background:#000e;border:1px solid var(--line);border-radius:8px;padding:6px 10px;color:var(--ink);white-space:pre;z-index:9}
+</style></head><body>
+<main>
+<header>
+  <h1>LSD&middot;OFFLOAD</h1>
+  <span class="pill" id="pGame"><span class="dot"></span><span>connecting</span></span>
+  <span class="pill" id="pBusy"><span class="dot"></span><span>decoder</span></span>
+  <span class="pill" id="pInfo"></span>
+</header>
+<section class="top">
+  <div class="card hero"><h2>Decoded remotely</h2><div class="ring" id="ring"><div><b id="pct">&ndash;</b><small>last 60 s</small></div></div></div>
+  <div class="tiles" id="tiles"></div>
+</section>
+<section class="charts" id="graphs"></section>
+<section class="card scroll"><h2>Details</h2><table id="nums"></table></section>
+<section class="card"><h2>Settings</h2><form id="form" onsubmit="return false"></form></section>
+<footer><button onclick="fetch('/reset',{method:'POST'})">Reset history</button></footer>
+</main>
+<div id="tip"></div>
+<script>
+let D=null,filled=false,I={},hover=null;
+const $=id=>document.getElementById(id);
+const sum=(h,n)=>h.reduce((a,e)=>a+(e.g[I[n]]||0),0);
+const max=(h,n)=>h.reduce((a,e)=>Math.max(a,e.g[I[n]]||0),0);
+const avg=(h,f)=>h.length?h.reduce((a,e)=>a+f(e),0)/h.length:0;
+const mx=(h,f)=>h.reduce((a,e)=>Math.max(a,f(e)),0);
+const locals=()=>D.names.filter(n=>n.startsWith('local_')&&n!='local_us');
+const localSum=h=>locals().reduce((a,n)=>a+sum(h,n),0);
+const share=h=>{const s=sum(h,'sent'),t=s+localSum(h);return t?100*s/t:null};
+const MiB=v=>v/1048576;
+
+function fillForm(){
+  const f=$('form');f.innerHTML='';
+  for(const [k,v] of Object.entries(D.settings)){
+    if(k=='busy')continue; // set by the server; shown as a pill
+    const l=document.createElement('label');l.textContent=k;
+    const i=document.createElement('input');i.name=k;
+    if(['enabled','auto_cap','verify'].includes(k)){i.type='checkbox';i.checked=v!=0;}
+    else{i.type='number';i.min=0;i.value=v;}
+    l.appendChild(i);f.appendChild(l);
+  }
+  const b=document.createElement('button');b.textContent='Apply';b.onclick=apply;f.appendChild(b);
+}
+async function apply(){
+  const p=[];
+  for(const i of $('form').querySelectorAll('input'))
+    p.push(i.name+'='+(i.type=='checkbox'?(i.checked?1:0):(parseInt(i.value)||0)));
+  await fetch('/settings',{method:'POST',body:p.join('&')});
+  filled=false;
+}
+function row(name,h){
+  const sent=sum(h,'sent'),p=share(h);
+  const by=locals().map(n=>[n.slice(6),sum(h,n)]).filter(x=>x[1]).map(x=>x.join(' ')).join(', ')||'none';
+  return [name,p==null?'-':p.toFixed(1)+'%',by,sum(h,'late'),(avg(h,e=>e.i)).toFixed(2),(avg(h,e=>e.o)).toFixed(2),
+    sent?(sum(h,'remote_us')/sent/1000).toFixed(1):'-',(max(h,'max_rtt_us')/1000).toFixed(1),
+    MiB(h.length?h[h.length-1].g[I.inflight]:0).toFixed(2)+' / '+MiB(h.length?h[h.length-1].g[I.cap]:0).toFixed(2),
+    mx(h,e=>e.wb).toFixed(1),mx(h,e=>e.b).toFixed(1)];
+}
+
+// Charts are built once and redrawn, so hovering survives the polling.
+const CHARTS=[
+  {title:'Remote share',unit:'%',top:100,s:[['remote',e=>share([e]),'--blue']]},
+  {title:'Throughput',unit:'MB/s',s:[['in',e=>e.i,'--blue'],['out',e=>e.o,'--orange']]},
+  {title:'In flight',unit:'MiB',s:[['in flight',e=>MiB(e.g[I.inflight]),'--blue'],['cap',e=>MiB(e.g[I.cap]),'--orange']]},
+  {title:'Round trip',unit:'ms',s:[['max',e=>e.g[I.max_rtt_us]/1000,'--orange'],['avg',e=>e.g[I.avg_rtt_us]/1000,'--blue']]},
+];
+const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const fmt=v=>v==null?'-':v>=100?v.toFixed(0):v.toFixed(1);
+for(const c of CHARTS){
+  const d=document.createElement('div');d.className='card';
+  d.innerHTML='<div class="head"><h2>'+c.title+' ('+c.unit+')</h2><div class="legend"></div></div><canvas></canvas>';
+  $('graphs').appendChild(d);
+  c.canvas=d.querySelector('canvas');c.legend=d.querySelector('.legend');
+  c.canvas.onmousemove=e=>{hover={c,x:e.offsetX,mx:e.clientX,my:e.clientY};draw()};
+  c.canvas.onmouseleave=()=>{hover=null;draw()};
+}
+function draw(){
+  if(!D)return;
+  const h=D.history,tip=$('tip');tip.style.display='none';
+  for(const c of CHARTS){
+    const cv=c.canvas,W=cv.clientWidth,H=cv.clientHeight,r=devicePixelRatio||1;
+    cv.width=W*r;cv.height=H*r;
+    const x=cv.getContext('2d');x.scale(r,r);x.font='10px system-ui';
+    let m=c.top||0;
+    if(!m){for(const s of c.s)for(const e of h)m=Math.max(m,s[1](e)||0);
+      const p=Math.pow(10,Math.floor(Math.log10(m||1)));m=Math.ceil((m||1)/p*1.05)*p;}
+    const L=34,B=16,T=8,n=Math.max(h.length-1,1);
+    const px=i=>L+i*(W-L-6)/n,py=v=>H-B-v/m*(H-B-T);
+    x.lineWidth=1;x.textAlign='right';
+    for(let k=0;k<=2;k++){const v=m*k/2,y=Math.round(py(v))+.5;
+      x.strokeStyle='#2c2c2a';x.beginPath();x.moveTo(L,y);x.lineTo(W,y);x.stroke();
+      x.fillStyle=css('--mute');x.fillText(+v.toFixed(2),L-6,y+3);}
+    x.fillText('now',W-4,H-3);x.textAlign='left';x.fillText('-'+Math.max(h.length-1,0)+' s',L,H-3);
+    c.s.forEach((s,k)=>{
+      const col=css(s[2]),runs=[[]];
+      h.forEach((e,i)=>{const v=s[1](e);if(v==null){runs.push([]);return}runs[runs.length-1].push([px(i),py(v)])});
+      for(const run of runs){
+        if(!run.length)continue;
+        const path=()=>{x.beginPath();run.forEach((p,i)=>i?x.lineTo(...p):x.moveTo(...p))};
+        if(k==0){const g=x.createLinearGradient(0,T,0,H-B);g.addColorStop(0,col+'55');g.addColorStop(1,col+'00');
+          path();x.lineTo(run[run.length-1][0],H-B);x.lineTo(run[0][0],H-B);x.fillStyle=g;x.fill();}
+        path();x.strokeStyle=col;x.lineWidth=2;x.lineJoin='round';x.shadowColor=col;x.shadowBlur=8;x.stroke();x.shadowBlur=0;
+        if(run.length==1){x.fillStyle=col;x.fillRect(run[0][0]-1,run[0][1]-1,2,2)}
+      }
+    });
+    const last=h[h.length-1];
+    c.legend.innerHTML=c.s.map(s=>'<span><i style="background:var('+s[2]+')"></i>'+s[0]+'<b>'+fmt(last?s[1](last):null)+'</b></span>').join('');
+    if(hover&&hover.c==c&&h.length){
+      const i=Math.max(0,Math.min(h.length-1,Math.round((hover.x-L)*n/(W-L-6))));
+      x.strokeStyle='#ffffff66';x.lineWidth=1;x.beginPath();x.moveTo(px(i),T);x.lineTo(px(i),H-B);x.stroke();
+      tip.textContent=(h.length-1-i)+' s ago\n'+c.s.map(s=>s[0]+': '+fmt(s[1](h[i]))+' '+c.unit).join('\n');
+      tip.style.display='block';
+      tip.style.left=Math.min(hover.mx+14,innerWidth-tip.offsetWidth-8)+'px';tip.style.top=hover.my+14+'px';
+    }
+  }
+}
+function pill(id,state,text){const p=$(id);p.className='pill '+state;p.lastChild.textContent=text;}
+function tile(name,value,note){return '<div class="card tile"><h2>'+name+'</h2><b>'+value+'</b><small>'+note+'</small></div>';}
+async function poll(){
+  try{
+    D=await (await fetch('/stats')).json();
+    D.names.forEach((n,i)=>I[n]=i);
+    if(!filled){fillForm();filled=true;}
+    const h=D.history,last=h.slice(-1),l60=h.slice(-60),now=last[0];
+    const g=n=>now?now.g[I[n]]:0;
+    pill('pGame',g('connected')?'good':'bad',g('connected')?'game connected':'game not connected');
+    pill('pBusy',D.busy?'warn':g('connected')?'good':'',D.busy?'decoder busy':g('connected')?'decoder keeping up':'decoder idle');
+    $('pInfo').textContent=D.band+' · '+D.threads+' threads';
+    const p=share(l60);
+    $('ring').style.setProperty('--p',p||0);
+    $('pct').textContent=p==null?'idle':p.toFixed(1)+'%';
+    const sent=sum(l60,'sent');
+    $('tiles').innerHTML=
+      tile('Data in',fmt(now?now.i:0),'MB/s · 60 s avg '+fmt(avg(l60,e=>e.i)))+
+      tile('Data out',fmt(now?now.o:0),'MB/s · 60 s avg '+fmt(avg(l60,e=>e.o)))+
+      tile('Round trip',sent?fmt(sum(l60,'remote_us')/sent/1000):'-','ms avg · 60 s max '+fmt(max(l60,'max_rtt_us')/1000))+
+      tile('Decoded on PC',localSum(l60),'requests, last 60 s')+
+      tile('Late replies',sum(l60,'late'),'dropped, last 60 s')+
+      tile('Errors',D.errors,'of '+D.requests.toLocaleString('en')+' requests');
+    const hd=['','remote','local by reason','late','MB/s in','MB/s out','avg rtt ms','max rtt ms','inflight/cap MB','queue p99 ms','decode p99 ms'];
+    const rows=[row('last 1 s',last),row('last 60 s',l60)];
+    $('nums').innerHTML='<tr>'+hd.map(x=>'<th>'+x+'</th>').join('')+'</tr>'+rows.map(r=>'<tr>'+r.map(x=>'<td>'+x+'</td>').join('')+'</tr>').join('');
+    draw();
+  }catch(e){pill('pGame','bad','no connection to server');pill('pBusy','','decoder unknown');}
+}
+addEventListener('resize',draw);
+poll();setInterval(poll,1000);
+</script></body></html>

@@ -223,11 +223,29 @@ pub fn fingerprint() -> String {
 /// so every static sampler is discovered and written to `static-samplers.txt`
 /// before `warm` computes its fingerprint or spawns worker processes. `each`
 /// is told the number of shaders after each one.
-pub fn prime_samplers(dir: &Path, mut each: impl FnMut(usize)) -> usize {
+///
+/// With `which` (pipeline numbers in the file, as `warm --used` picks them),
+/// only the shaders those pipelines use: the rest of the 84,000 known
+/// pipelines' shaders are not translated (after a change of the translator,
+/// every one of them is a cache miss, translated one after another).
+pub fn prime_samplers(dir: &Path, which: Option<&[usize]>, mut each: impl FnMut(usize)) -> usize {
     let _ = crate::host::host();
+    let used: Option<HashSet<[u8; 32]>> = which.map(|which| {
+        let wanted: HashSet<usize> = which.iter().copied().collect();
+        let mut hashes = HashSet::new();
+        walk_pipelines(dir, |n, entry| {
+            if wanted.contains(&n) {
+                hashes.extend(shader_hashes(entry));
+            }
+        });
+        hashes
+    });
     let mut places = Vec::new();
-    walk_shaders(dir, |_stage, _hash, at, len| {
-        places.push((at, len));
+    // (in the file's order, as before: the static samplers are numbered as met)
+    walk_shaders(dir, |_stage, hash, at, len| {
+        if used.as_ref().is_none_or(|u| u.contains(&hash)) {
+            places.push((at, len));
+        }
     });
     let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else {
         return 0;
@@ -299,6 +317,20 @@ pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64
             .is_some();
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
+}
+
+/// The hashes of the shaders a pipeline entry names (none if it is torn).
+fn shader_hashes(entry: &[u8]) -> Vec<[u8; 32]> {
+    let mut out = Vec::new();
+    let Some((&count, mut rest)) = entry.get(16..).and_then(<[u8]>::split_first) else { return out };
+    for _ in 0..count {
+        let Some((head, after)) = rest.split_first_chunk::<33>() else { break };
+        let mut hash = [0; 32];
+        hash.copy_from_slice(&head[1..]);
+        out.push(hash);
+        rest = after;
+    }
+    out
 }
 
 #[allow(clippy::type_complexity)]

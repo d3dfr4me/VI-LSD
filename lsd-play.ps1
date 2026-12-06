@@ -119,6 +119,7 @@ $envMap = @{
     "VICTORY_AMBIENT_SPECULAR"                = "1"
     "VICTORY_AMBIENT_AIR"                     = "1.5"
     "VICTORY_EARLY_DEPTH"                     = "1"
+    "VICTORY_NAN_SCRUB"                       = "1"
     "VICTORY_LEAVE_OUT"                       = "02384a60fda6f2d0,731a39171b568298"
     "VICTORY_PIPELINE_BOOK"                   = "1"
     "VICTORY_BVH_NO_HIT"                      = "1"
@@ -261,6 +262,11 @@ switch ($prioSetting) {
 # DirectStorage world-streaming worker priority (-2..2, or 15: time critical; default -1)
 $dsPrio = if ($null -ne $cfg.PSObject.Properties["dstorage_priority"]) { $(if ([int]$cfg.dstorage_priority -eq 15) { 15 } else { [Math]::Min(2, [Math]::Max(-2, [int]$cfg.dstorage_priority)) }) } else { -1 }
 $envMap["VICTORY_DSTORAGE_PRIORITY"] = [string]$dsPrio
+
+# BCPack offload to another machine running lsd-offload (an IP, optionally :port; empty: off)
+if ($cfg.offload_ip -and ([string]$cfg.offload_ip).Trim()) {
+    $envMap["VICTORY_OFFLOAD"] = ([string]$cfg.offload_ip).Trim()
+}
 
 # DLSS Frame Generation launch flag (ready at launch; pick 2X/3X/4X/etc. in-game via F1 menu)
 $fgEnabled = ($null -ne $cfg.PSObject.Properties["dlss_framegen"] -and [bool]$cfg.dlss_framegen)

@@ -131,6 +131,8 @@ pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
 pub(crate) const AIR: (u8, u32) = (1, 32);
 pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
+/// The miss program's layer (its first root constant): opaque surfaces, then glass.
+pub(crate) const MISS_OPAQUE: u32 = 0;
 pub(crate) const HIT_LIGHT: (u8, u32) = (1, 128);
 pub(crate) const HIT_DEPTH: (u8, u32) = (0, 448);
 pub(crate) const REFLECTIONS: (u8, u32) = (1, 40);

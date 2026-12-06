@@ -160,6 +160,23 @@ thread_local! {
     static PASS_BUDGET: std::cell::Cell<Option<(u64, u64, bool)>> = const { std::cell::Cell::new(None) };
 }
 
+/// Whether the reflections' miss program for opaque surfaces is left out,
+/// `keep` being what `VICTORY_RAYMISS_KEEP` asked (`None`: unset) and
+/// `estimated` whether the specular stand-in follows the program with
+/// `VICTORY_RAYMISS_ESTIMATED=1` (asked only when `keep` is unset and the
+/// title's rays find nothing).
+///
+/// Left out for the sky's light it gives each ray when rays find nothing: a
+/// white grain on floors at a grazing angle that the title's denoiser cannot
+/// smooth, and tunnels lit as if open to the sky. With the stand-in that
+/// light is replaced by the estimate along the reflected direction.
+fn miss_left_out(keep: Option<bool>, estimated: impl FnOnce() -> bool) -> bool {
+    match keep {
+        Some(keep) => !keep,
+        None => !crate::pipeline::rays_found() && !estimated(),
+    }
+}
+
 /// Whether [`State::bring_bake_sources`] synchronously uploads the exact
 /// textures referenced by a decoration bake draw (`VICTORY_BAKE_SOURCES=0`: off).
 fn bake_sources_on() -> bool {
@@ -4309,6 +4326,10 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        if self.sky_miss_left_out(p) {
+            once!("reflections' miss program left out for opaque surfaces: rays find nothing or VICTORY_RAYMISS_KEEP=0 (=1 runs it)");
+            return;
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
@@ -4365,6 +4386,40 @@ impl State {
         if p.stages.first().is_some_and(|s| s.shader.probe.is_some()) {
             self.light_probe(list, p, true);
         }
+    }
+
+    /// Whether this dispatch of `p` is the reflections' miss program for
+    /// opaque surfaces (layer [`crate::ambient::MISS_OPAQUE`]), left out when
+    /// the title's rays find nothing to hit (no structure builder,
+    /// [`crate::pipeline::rays_found`]): nearly every ray the screen-space
+    /// march does not resolve reaches it then, and it gives each the sky's
+    /// light, a white grain on floors seen at a grazing angle. Left out, those
+    /// rays keep what the screen-space passes found. Glass and water runs are
+    /// kept. `VICTORY_RAYMISS_KEEP=1` runs it always, `0` never;
+    /// `VICTORY_RAYMISS_ESTIMATED=1` runs it while the specular stand-in
+    /// follows it.
+    fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
+        static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
+            && self.miss_layer(p) == crate::ambient::MISS_OPAQUE
+            && miss_left_out(*ASKED.get_or_init(|| std::env::var_os("VICTORY_RAYMISS_KEEP").map(|v| v != "0")), || {
+                crate::asked_for!("VICTORY_RAYMISS_ESTIMATED")
+                    && crate::ambient::on()
+                    && crate::ambient::specular().is_some()
+            })
+    }
+
+    /// The miss program's layer: its first root constant (`u32::MAX`: none).
+    fn miss_layer(&self, p: &HostPipeline) -> u32 {
+        p.stages
+            .first()
+            .map(|s| s.translated())
+            .and_then(|t| t.used.iter().find(|u| u.root == RootType::Constants))
+            .and_then(|u| match self.roots_ref(true).get(usize::from(u.slot)) {
+                Some(Root::Constants(c)) => c.first().copied(),
+                _ => None,
+            })
+            .unwrap_or(u32::MAX)
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`
@@ -6320,6 +6375,10 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
         };
+        if kind == DISPATCH && self.sky_miss_left_out(p) {
+            once!("reflections' miss program left out for opaque surfaces: rays find nothing or VICTORY_RAYMISS_KEEP=0 (=1 runs it)");
+            return false;
+        }
         // Indirect rectangles (the title's tiled lighting, 256
         // indirect draws a frame, makes their corners from the vertex
         // number) are completed by the pipeline's geometry stage: the

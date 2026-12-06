@@ -38,6 +38,11 @@ fn main() {
     let mut list = Vec::new();
     files(&src, &mut list);
     list.sort();
+    // No files would give FNV's starting value as the fingerprint, the same
+    // for every build: the shader cache would then never see the translator
+    // change (a release build of 2026-12-05 did this, and served stale
+    // translations).
+    assert!(!list.is_empty(), "victory-shader build.rs found no .rs files in {}: the shader cache fingerprint would be empty", src.display());
     let mut state = [0xcbf2_9ce4_8422_2325u64, 0x8422_2325_cbf2_9ce4u64];
     let mut switches = std::collections::BTreeSet::new();
     for p in &list {
